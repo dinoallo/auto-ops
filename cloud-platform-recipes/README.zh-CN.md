@@ -9,6 +9,7 @@ English version: `README.md`
 - 为指定虚拟机实例创建磁盘快照
 - 为显式指定的多块腾讯云 CBS 云硬盘扩容
 - 各云平台的配方按云平台目录归类维护
+- 跨云更新 Cloud Firewall 地址簿和 VPC 网络地址集合
 - 当平台支持且配方已实现时，支持云平台原生一致性组快照
 
 当前状态：
@@ -18,6 +19,8 @@ English version: `README.md`
 - `tencentcloud/create-vm-disk-snapshots` 已实现
 - `tencentcloud/resize-cloud-disks` 已实现
 - `volcengine/create-vm-disk-snapshots` 已实现
+- `update-firewall-address-lists` 已实现，支持阿里云和火山云
+- `update-vpc-prefix-lists` 已实现，支持阿里云、火山云和腾讯云
 
 ## 目录结构
 
@@ -27,6 +30,8 @@ English version: `README.md`
 - `tencentcloud/create-vm-disk-snapshots/`：腾讯云 CVM/CBS 快照配方
 - `tencentcloud/resize-cloud-disks/`：腾讯云 CBS 云硬盘扩容配方
 - `volcengine/create-vm-disk-snapshots/`：火山引擎 ECS/EBS 快照配方
+- `update-firewall-address-lists/`：跨云 Cloud Firewall 地址簿配方
+- `update-vpc-prefix-lists/`：跨云前缀列表与腾讯云地址模板配方
 
 ## 通用执行模型
 
@@ -53,6 +58,13 @@ English version: `README.md`
 - `snapshot_tags`：可选的云平台标签或 labels
 
 每个平台的配方还需要平台特定上下文，例如区域、项目或账号范围。
+
+## 地址与前缀列表更新
+
+`update-firewall-address-lists` 更新阿里云和火山云 Cloud Firewall 的
+IP/IPv6 地址簿。`update-vpc-prefix-lists` 更新阿里云与火山云 VPC 前缀列表，
+以及腾讯云 IP 地址模板和 IP 地址模板组。两个配方都支持 `replace`、
+`append`、`remove`，按集合而不是平台顺序比较，并在已收敛时跳过修改。
 
 ## 腾讯云云硬盘扩容
 
