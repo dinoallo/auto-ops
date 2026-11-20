@@ -9,29 +9,35 @@ Current scope:
 - create disk snapshots for explicit VM instance targets
 - resize multiple explicitly identified Tencent Cloud CBS disks
 - keep provider-specific recipes grouped under each cloud platform
-- update cross-provider Cloud Firewall address books and VPC network-address sets
+- update Cloud Firewall address books and VPC network-address sets by provider
 - support provider-native consistency group snapshots when the platform supports them and the recipe implements that path
 
 Current status:
 
 - `aliyun/create-vm-disk-snapshots` is implemented
 - `gcp/create-vm-disk-snapshots` is implemented
+- `aliyun/update-firewall-address-lists` is implemented
+- `aliyun/update-vpc-prefix-lists` is implemented
 - `tencentcloud/create-vm-disk-snapshots` is implemented
+- `tencentcloud/update-address-templates` is implemented
 - `tencentcloud/resize-cloud-disks` is implemented
+- `volcengine/update-firewall-address-lists` is implemented
+- `volcengine/update-vpc-prefix-lists` is implemented
 - `volcengine/create-vm-disk-snapshots` is implemented
-- `update-firewall-address-lists` is implemented for Aliyun and Volcengine
-- `update-vpc-prefix-lists` is implemented for Aliyun, Volcengine, and Tencent Cloud
 
 ## Layout
 
 - `IMPLEMENTATION-PLAN.md`: working implementation notes for the recipe family
 - `aliyun/create-vm-disk-snapshots/`: Aliyun ECS snapshot recipe
+- `aliyun/update-firewall-address-lists/`: Aliyun Cloud Firewall address-book recipe
+- `aliyun/update-vpc-prefix-lists/`: Aliyun VPC prefix-list recipe
 - `gcp/create-vm-disk-snapshots/`: GCP Compute Engine snapshot recipe
 - `tencentcloud/create-vm-disk-snapshots/`: Tencent Cloud CVM/CBS snapshot recipe
+- `tencentcloud/update-address-templates/`: Tencent Cloud address-template recipe
 - `tencentcloud/resize-cloud-disks/`: Tencent Cloud CBS disk expansion recipe
+- `volcengine/update-firewall-address-lists/`: Volcengine Cloud Firewall address-book recipe
+- `volcengine/update-vpc-prefix-lists/`: Volcengine VPC prefix-list recipe
 - `volcengine/create-vm-disk-snapshots/`: Volcengine ECS/EBS snapshot recipe
-- `update-firewall-address-lists/`: cross-provider Cloud Firewall address-book recipe
-- `update-vpc-prefix-lists/`: cross-provider prefix-list and Tencent address-template recipe
 
 ## Common Execution Model
 
@@ -61,11 +67,11 @@ Each provider recipe also requires provider-specific context such as region, pro
 
 ## Address and Prefix List Updates
 
-`update-firewall-address-lists` updates Aliyun and Volcengine Cloud Firewall
-IP/IPv6 address books. `update-vpc-prefix-lists` updates Aliyun and Volcengine
-VPC prefix lists, plus Tencent Cloud IP address templates and IP address
-template groups. Both recipes use `replace`, `append`, and `remove` modes,
-compare sets rather than provider ordering, and skip mutation when converged.
+The provider-local address-set recipes update Aliyun and Volcengine Cloud
+Firewall IP/IPv6 address books, Aliyun and Volcengine VPC prefix lists, and
+Tencent Cloud IP address templates and template groups. They use `replace`,
+`append`, and `remove` modes, compare sets rather than provider ordering, and
+skip mutation when converged.
 
 ## Tencent Cloud Disk Expansion
 

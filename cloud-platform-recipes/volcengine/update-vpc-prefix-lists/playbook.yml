@@ -1,0 +1,78 @@
+---
+- name: Update a Volcengine VPC prefix list
+  hosts: "{{ target_hosts | default('localhost') }}"
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Reject check mode
+      ansible.builtin.fail:
+        msg: >-
+          This recipe may change Volcengine VPC prefix list and does not support --check.
+      when: ansible_check_mode
+
+    - name: Validate request shape
+      ansible.builtin.assert:
+        that:
+          - region is defined
+          - region is string
+          - region | length > 0
+          - resource_id is defined
+          - resource_id is string
+          - resource_id | length > 0
+          - entries is defined
+          - entries is sequence
+          - entries is not string
+          - update_mode is defined
+          - update_mode in ['replace', 'append', 'remove']
+        fail_msg: >-
+          Set region, resource_id, entries, and update_mode. entries must be a
+          list of CIDRs and update_mode must be replace, append, or remove.
+
+    - name: Validate non-replace modes require entries
+      ansible.builtin.assert:
+        that:
+          - entries | length > 0
+        fail_msg: Set entries to a non-empty list for append or remove mode.
+      when: update_mode != 'replace'
+
+    - name: Check Volcengine SDK dependencies
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - >-
+            from volcenginesdkcore.api_client import ApiClient; from volcenginesdkvpc.api.vpc_api import VPCApi; from volcenginesdkvpc.models.modify_prefix_list_request import ModifyPrefixListRequest
+      register: volcengine_prefix_list_sdk_check
+      changed_when: false
+      failed_when: false
+
+    - name: Fail when Volcengine SDK dependencies are missing
+      ansible.builtin.fail:
+        msg: >-
+          Install volcengine-python-sdk into the Python environment used by ansible-playbook.
+      when: volcengine_prefix_list_sdk_check.rc != 0
+
+    - name: Update the Volcengine VPC prefix list
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/update_volcengine_prefix_list.py"
+      environment:
+        RECIPE_REQUEST_JSON: "{{ {'region': region, 'resource_id': resource_id, 'entries': entries, 'update_mode': update_mode} | to_json }}"
+        VOLCENGINE_ACCESS_KEY: "{{ volcengine_access_key | default(lookup('env', 'VOLCENGINE_ACCESS_KEY'), true) }}"
+        VOLCENGINE_SECRET_KEY: "{{ volcengine_secret_key | default(lookup('env', 'VOLCENGINE_SECRET_KEY'), true) }}"
+        VOLCENGINE_SESSION_TOKEN: "{{ volcengine_session_token | default(lookup('env', 'VOLCENGINE_SESSION_TOKEN'), true) }}"
+      register: volcengine_prefix_list_run
+      changed_when: >-
+        volcengine_prefix_list_run.rc == 0 and
+        volcengine_prefix_list_run.stdout | length > 0 and
+        (volcengine_prefix_list_run.stdout | from_json).changed | default(false)
+      failed_when: volcengine_prefix_list_run.rc != 0
+
+    - name: Parse prefix list update result
+      ansible.builtin.set_fact:
+        volcengine_prefix_list_result: "{{ volcengine_prefix_list_run.stdout | from_json }}"
+
+    - name: Show prefix list update result
+      ansible.builtin.debug:
+        var: volcengine_prefix_list_result

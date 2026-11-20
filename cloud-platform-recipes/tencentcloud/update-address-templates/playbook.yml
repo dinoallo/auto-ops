@@ -1,0 +1,80 @@
+---
+- name: Update Tencent Cloud address templates
+  hosts: "{{ target_hosts | default('localhost') }}"
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Reject check mode
+      ansible.builtin.fail:
+        msg: >-
+          This recipe may change Tencent Cloud address template and does not support --check.
+      when: ansible_check_mode
+
+    - name: Validate Tencent Cloud address template request shape
+      ansible.builtin.assert:
+        that:
+          - region is defined
+          - region is string
+          - region | length > 0
+          - resource_kind is defined
+          - resource_kind in ['address_template', 'address_template_group']
+          - resource_id is defined
+          - resource_id is string
+          - resource_id | length > 0
+          - entries is defined
+          - entries is sequence
+          - entries is not string
+          - update_mode is defined
+          - update_mode in ['replace', 'append', 'remove']
+        fail_msg: >-
+          Set region, resource_kind, resource_id, entries, and update_mode. entries must be a list and update_mode must be replace,
+          append, or remove.
+
+    - name: Validate non-replace modes require entries
+      ansible.builtin.assert:
+        that:
+          - entries | length > 0
+        fail_msg: Set entries to a non-empty list for append or remove mode.
+      when: update_mode != 'replace'
+
+    - name: Check Tencent Cloud SDK dependencies
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - >-
+            from tencentcloud.common import credential; from tencentcloud.vpc.v20170312 import models, vpc_client
+      register: tencentcloud_address_template_sdk_check
+      changed_when: false
+      failed_when: false
+
+    - name: Fail when Tencent Cloud SDK dependencies are missing
+      ansible.builtin.fail:
+        msg: >-
+          Install tencentcloud-sdk-python-common and tencentcloud-sdk-python-vpc into the Python environment used by ansible-playbook.
+      when: tencentcloud_address_template_sdk_check.rc != 0
+
+    - name: Update the selected Tencent Cloud address template
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/update_tencentcloud_address_templates.py"
+      environment:
+        RECIPE_REQUEST_JSON: "{{ {'region': region, 'resource_kind': resource_kind, 'resource_id': resource_id, 'entries': entries, 'update_mode': update_mode} | to_json }}"
+        TENCENTCLOUD_SECRET_ID: "{{ tencentcloud_secret_id | default(lookup('env', 'TENCENTCLOUD_SECRET_ID'), true) }}"
+        TENCENTCLOUD_SECRET_KEY: "{{ tencentcloud_secret_key | default(lookup('env', 'TENCENTCLOUD_SECRET_KEY'), true) }}"
+        TENCENTCLOUD_TOKEN: "{{ tencentcloud_token | default(lookup('env', 'TENCENTCLOUD_TOKEN'), true) }}"
+      register: tencentcloud_address_template_run
+      changed_when: >-
+        tencentcloud_address_template_run.rc == 0 and
+        tencentcloud_address_template_run.stdout | length > 0 and
+        (tencentcloud_address_template_run.stdout | from_json).changed | default(false)
+      failed_when: tencentcloud_address_template_run.rc != 0
+
+    - name: Parse address template update result
+      ansible.builtin.set_fact:
+        tencentcloud_address_template_result: "{{ tencentcloud_address_template_run.stdout | from_json }}"
+
+    - name: Show address template update result
+      ansible.builtin.debug:
+        var: tencentcloud_address_template_result

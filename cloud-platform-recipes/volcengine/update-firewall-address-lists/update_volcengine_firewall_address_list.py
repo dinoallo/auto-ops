@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Update Aliyun or Volcengine Cloud Firewall address books.
-
-The playbook passes structured input through RECIPE_REQUEST_JSON so values do
-not appear in a process command line. Credentials are read from environment
-variables supplied by Ansible or inherited from the invoking shell.
-"""
+"""Update a Volcengine Cloud Firewall address book."""
 
 from __future__ import annotations
 
@@ -15,10 +10,7 @@ import sys
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 REQUEST_ENV = "RECIPE_REQUEST_JSON"
-ALIYUN_PROVIDER = "aliyun"
-VOLCENGINE_PROVIDER = "volcengine"
 UPDATE_MODES = ("replace", "append", "remove")
-ALIYUN_PAGE_SIZE = 50
 VOLCENGINE_PAGE_SIZE = 1000
 
 
@@ -30,16 +22,13 @@ def main() -> int:
     try:
         request = load_request()
         validate_request(request)
-        if request["cloud_provider"] == ALIYUN_PROVIDER:
-            result = run_aliyun(request)
-        else:
-            result = run_volcengine(request)
+        result = run_volcengine(request)
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     except RecipeError as exc:
         print(f"recipe error: {exc}", file=sys.stderr)
         return 2
-    except Exception as exc:  # SDK failures and provider API failures.
+    except Exception as exc:  # SDK/API failures.
         print(f"cloud SDK/API error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 3
 
@@ -58,29 +47,25 @@ def load_request() -> Dict[str, Any]:
 
 
 def validate_request(request: Mapping[str, Any]) -> None:
-    for field in ("cloud_provider", "region", "resource_id", "update_mode"):
+    for field in ("region", "resource_id", "update_mode"):
         value = request.get(field)
         if not isinstance(value, str) or not value.strip():
             raise RecipeError(f"Set {field} to a non-empty string.")
 
-    request["cloud_provider"] = request["cloud_provider"].strip()
     request["region"] = request["region"].strip()
     request["resource_id"] = request["resource_id"].strip()
     request["update_mode"] = request["update_mode"].strip()
 
-    if request["cloud_provider"] not in (ALIYUN_PROVIDER, VOLCENGINE_PROVIDER):
-        raise RecipeError("cloud_provider must be aliyun or volcengine.")
     if request["update_mode"] not in UPDATE_MODES:
         raise RecipeError("update_mode must be replace, append, or remove.")
-    if request["cloud_provider"] == VOLCENGINE_PROVIDER:
-        cloud_firewall_id = request.get("cloud_firewall_id")
-        if cloud_firewall_id is not None and (
-            not isinstance(cloud_firewall_id, str) or not cloud_firewall_id.strip()
-        ):
-            raise RecipeError("Set cloud_firewall_id to a non-empty string or omit it.")
-        request["cloud_firewall_id"] = (
-            cloud_firewall_id.strip() if isinstance(cloud_firewall_id, str) else None
-        )
+    cloud_firewall_id = request.get("cloud_firewall_id")
+    if cloud_firewall_id is not None and (
+        not isinstance(cloud_firewall_id, str) or not cloud_firewall_id.strip()
+    ):
+        raise RecipeError("Set cloud_firewall_id to a non-empty string or omit it.")
+    request["cloud_firewall_id"] = (
+        cloud_firewall_id.strip() if isinstance(cloud_firewall_id, str) else None
+    )
 
     raw_entries = request.get("entries")
     if not isinstance(raw_entries, list):
@@ -171,13 +156,11 @@ def plan_update(
     }
 
 
-def aliyun_credentials() -> Dict[str, Optional[str]]:
-    access_key_id = required_env("ALIBABA_CLOUD_ACCESS_KEY_ID")
-    access_key_secret = required_env("ALIBABA_CLOUD_ACCESS_KEY_SECRET")
+def volcengine_credentials() -> Dict[str, Optional[str]]:
     return {
-        "access_key_id": access_key_id,
-        "access_key_secret": access_key_secret,
-        "security_token": os.environ.get("ALIBABA_CLOUD_SECURITY_TOKEN") or None,
+        "access_key": required_env("VOLCENGINE_ACCESS_KEY"),
+        "secret_key": required_env("VOLCENGINE_SECRET_KEY"),
+        "session_token": os.environ.get("VOLCENGINE_SESSION_TOKEN") or None,
     }
 
 
@@ -186,114 +169,6 @@ def required_env(name: str) -> str:
     if not value:
         raise RecipeError(f"Set {name} in the environment or through the matching Ansible variable.")
     return value
-
-
-def run_aliyun(request: Mapping[str, Any]) -> Dict[str, Any]:
-    from alibabacloud_cloudfw20171207 import models as cloudfw_models
-    from alibabacloud_cloudfw20171207.client import Client
-    from alibabacloud_tea_openapi import models as open_api_models
-
-    credentials = aliyun_credentials()
-    config = open_api_models.Config(
-        access_key_id=credentials["access_key_id"],
-        access_key_secret=credentials["access_key_secret"],
-        security_token=credentials["security_token"],
-        region_id=request["region"],
-        endpoint=f"cloudfw.{request['region']}.aliyuncs.com",
-    )
-    client = Client(config)
-
-    address_book: Optional[Any] = None
-    request_id: Optional[str] = None
-    page = 1
-    while True:
-        response = client.describe_address_book(
-            cloudfw_models.DescribeAddressBookRequest(
-                group_uuid=request["resource_id"],
-                current_page=str(page),
-                page_size=str(ALIYUN_PAGE_SIZE),
-            )
-        )
-        body = response.body
-        request_id = getattr(body, "request_id", request_id)
-        books = list(getattr(body, "acls", None) or [])
-        matches = [book for book in books if getattr(book, "group_uuid", None) == request["resource_id"]]
-        if len(matches) > 1:
-            raise RecipeError("Aliyun returned more than one address book for the requested GroupUuid.")
-        if matches:
-            address_book = matches[0]
-            break
-        try:
-            total_count = int(getattr(body, "total_count", "0") or 0)
-        except (TypeError, ValueError) as exc:
-            raise RecipeError("Aliyun returned an invalid TotalCount while describing address books.") from exc
-        if page * ALIYUN_PAGE_SIZE >= total_count or not books:
-            break
-        page += 1
-
-    if address_book is None:
-        raise RecipeError(f"Aliyun Cloud Firewall address book {request['resource_id']} was not found.")
-
-    group_type = getattr(address_book, "group_type", None)
-    if group_type not in ("ip", "ipv6"):
-        raise RecipeError(
-            f"Only IP or IPv6 address books are supported; GroupType={group_type!r} was returned."
-        )
-    if int(getattr(address_book, "auto_add_tag_ecs", 0) or 0):
-        raise RecipeError("Only manually managed Aliyun address books are supported.")
-    raw_entries = getattr(address_book, "address_list", None) or []
-    if isinstance(raw_entries, str):
-        raw_entries = [item for item in raw_entries.split(",") if item]
-    current_entries = normalize_existing_entries(
-        raw_entries, provider="Aliyun", group_type=group_type
-    )
-    requested_entries = filter_entries_by_family(request["entries"], expected_group_type=group_type)
-    plan = plan_update(
-        current_entries=current_entries,
-        requested_entries=requested_entries,
-        update_mode=request["update_mode"],
-    )
-
-    if plan["changed"]:
-        response = client.modify_address_book(
-            cloudfw_models.ModifyAddressBookRequest(
-                group_uuid=request["resource_id"],
-                group_name=getattr(address_book, "group_name", None),
-                description=getattr(address_book, "description", None) or "",
-                address_list=",".join(plan["final_entries"]),
-                modify_mode="Cover",
-            )
-        )
-        request_id = getattr(getattr(response, "body", None), "request_id", request_id)
-
-    return normalized_result(
-        request=request,
-        plan=plan,
-        request_id=request_id,
-    )
-
-
-def filter_entries_by_family(entries: Sequence[str], *, expected_group_type: str) -> List[str]:
-    expected_version = 6 if expected_group_type == "ipv6" else 4
-    invalid = [
-        entry
-        for entry in entries
-        if ipaddress.ip_network(entry).version != expected_version
-    ]
-    if invalid:
-        raise RecipeError(
-            f"entries contains an address family not allowed by GroupType={expected_group_type}: "
-            + ", ".join(invalid)
-        )
-    return list(entries)
-
-
-def volcengine_credentials() -> Dict[str, Optional[str]]:
-    return {
-        "access_key": required_env("VOLCENGINE_ACCESS_KEY"),
-        "secret_key": required_env("VOLCENGINE_SECRET_KEY"),
-        "session_token": os.environ.get("VOLCENGINE_SESSION_TOKEN") or None,
-    }
 
 
 def run_volcengine(request: Mapping[str, Any]) -> Dict[str, Any]:
@@ -377,11 +252,26 @@ def run_volcengine(request: Mapping[str, Any]) -> Dict[str, Any]:
     )
 
 
+def filter_entries_by_family(entries: Sequence[str], *, expected_group_type: str) -> List[str]:
+    expected_version = 6 if expected_group_type == "ipv6" else 4
+    invalid = [
+        entry
+        for entry in entries
+        if ipaddress.ip_network(entry).version != expected_version
+    ]
+    if invalid:
+        raise RecipeError(
+            f"entries contains an address family not allowed by GroupType={expected_group_type}: "
+            + ", ".join(invalid)
+        )
+    return list(entries)
+
+
 def normalized_result(
     *, request: Mapping[str, Any], plan: Mapping[str, Any], request_id: Optional[str]
 ) -> Dict[str, Any]:
     return {
-        "provider": request["cloud_provider"],
+        "provider": "volcengine",
         "resource_type": "cloud_firewall",
         "resource_kind": "address_book",
         "resource_id": request["resource_id"],
