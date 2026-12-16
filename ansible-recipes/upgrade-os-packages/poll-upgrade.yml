@@ -1,0 +1,46 @@
+---
+- name: Wait for the next package upgrade log update
+  ansible.builtin.shell: |
+    set -eu
+    log="{{ upgrade_log_path }}"
+    pid_file="{{ upgrade_pid_file }}"
+    exit_file="{{ upgrade_exit_file }}"
+    start="{{ upgrade_log_lines_seen | default(0) | int }}"
+    sleep {{ upgrade_poll_interval_effective | int }}
+    [ -f "$log" ] || : > "$log"
+    total=$(wc -l < "$log" | tr -d '[:space:]')
+    if [ "$total" -gt "$start" ]; then
+      sed -n "$((start + 1)),${total}p" "$log"
+    fi
+    exit_code="none"
+    if [ -f "$exit_file" ]; then
+      exit_code=$(tr -d '[:space:]' < "$exit_file")
+      [ -n "$exit_code" ] || exit_code="none"
+    fi
+    alive="no"
+    if [ -s "$pid_file" ] && kill -0 "$(cat "$pid_file")" 2>/dev/null; then
+      alive="yes"
+    fi
+    elapsed=$(( $(date +%s) - {{ upgrade_poll_started_at | int }} ))
+    printf '@@POLL@@\n%s\n%s\n%s\n%s\n' "$total" "$exit_code" "$alive" "$elapsed"
+  register: upgrade_poll
+  changed_when: false
+
+- name: Show new package upgrade log lines
+  ansible.builtin.debug:
+    msg: "{{ upgrade_poll.stdout_lines[:-5] }}"
+  when: upgrade_poll.stdout_lines | length > 5
+
+- name: Record the package upgrade poll state
+  ansible.builtin.set_fact:
+    upgrade_log_lines_seen: "{{ upgrade_poll.stdout_lines[-4] | int }}"
+    upgrade_exit_code: "{{ upgrade_poll.stdout_lines[-3] }}"
+    upgrade_process_alive: "{{ upgrade_poll.stdout_lines[-2] == 'yes' }}"
+    upgrade_poll_elapsed: "{{ upgrade_poll.stdout_lines[-1] | int }}"
+
+- name: Keep polling until apt-get finishes
+  ansible.builtin.include_tasks: poll-upgrade.yml
+  when:
+    - upgrade_exit_code == 'none'
+    - upgrade_process_alive | bool
+    - upgrade_poll_elapsed | int < upgrade_poll_timeout_effective | int

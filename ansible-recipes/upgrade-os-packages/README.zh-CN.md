@@ -2,20 +2,34 @@
 
 英文版：`README.md`
 
-这个 recipe 使用 `apt` 升级 Ubuntu 主机上已经安装的操作系统软件包。当前只支持 Ubuntu，并且默认一次只处理一台主机，以降低软件包变更和可选重启带来的影响范围。
+这个 recipe 使用 `apt` 升级 Ubuntu 主机上已经安装的操作系统软件包。当前只支持 Ubuntu，默认一次只处理一台主机，以降低软件包变更和可选重启带来的影响范围；可以通过 `upgrade_batch_size` 支持并行分批升级。
 
 ## 文件
 
 - `playbook.yml`: recipe 主体
+- `poll-upgrade.yml`: 用于跟踪后台 `apt-get` 日志的 task 文件
 
 ## 这个 Recipe 会做什么
 
 1. 校验目标主机确实是使用 `apt` 的 Ubuntu 系统。
 2. 刷新本地 apt 软件包索引。
-3. 默认执行一次常规的软件包升级。
-4. 可选执行 `autoremove` 和 `autoclean`。
-5. 升级后检查 `/var/run/reboot-required` 是否存在。
-6. 当检测到需要重启时，可选自动重启主机。
+3. 显示待升级的软件包计划，包括将要升级的软件包。
+4. 默认在后台启动一次常规的 `apt-get` 升级，持续跟踪日志并实时打印新增内容，直到升级结束。
+5. 可选执行 `autoremove` 和 `autoclean`。
+6. 升级后检查 `/var/run/reboot-required` 是否存在。
+7. 当检测到需要重启时，可选自动重启主机。
+
+## 升级输出
+
+playbook 会在升级开始前打印待升级的软件包计划。升级本身以脱离终端的 `apt-get` 后台进程运行，输出写入 `upgrade_work_dir` 下的 `apt-upgrade.log`，因此即使 Ansible 连接中断，升级也会继续。
+
+在 `apt-get` 运行期间，playbook 每隔 `upgrade_poll_interval` 秒轮询一次日志，并打印自上次轮询以来新增的行。这样软件包下载、解包和配置的过程会实时出现在 playbook 输出中，而不是等升级任务结束后才显示。
+
+默认的 `upgrade_mode=yes` 对应后台命令 `apt-get upgrade --with-new-pkgs`；`upgrade_mode=dist` 对应 `apt-get dist-upgrade`。
+
+轮询循环使用递归的 task include，Ansible 对此大约有 250 层的限制。recipe 会校验 `upgrade_poll_timeout / upgrade_poll_interval` 不超过 200 次轮询；如果升级时间更长，请调大 `upgrade_poll_interval`。升级成功后会删除工作目录；升级失败或超时则会保留该目录，并在错误信息中给出完整日志的路径。
+
+在 `--check` 模式下不会执行后台升级，只会显示待升级计划。当 `upgrade_batch_size` 大于 1 时，同一批主机的输出会像 Ansible 通常的行为一样交错显示。
 
 ## 前置要求
 
@@ -30,12 +44,16 @@
 
 - `target_hosts`: 目标主机组，默认 `all`
 - `upgrade_mode`: apt 升级模式，只允许 `yes` 和 `dist`，默认 `yes`
+- `upgrade_batch_size`: 每批并行升级的主机数量，默认 `1`
 - `apt_cache_valid_time`: apt 元数据在多少秒内视为仍然有效，默认 `3600`
 - `apt_lock_timeout`: 等待 apt/dpkg 锁的秒数，默认 `300`
 - `autoremove_packages`: 是否执行 `apt autoremove`，默认 `false`
 - `autoclean_packages`: 是否执行 `apt autoclean`，默认 `false`
 - `reboot_if_required`: 当存在 `/var/run/reboot-required` 时是否自动重启，默认 `false`
 - `reboot_timeout`: 重启后等待主机恢复连接的秒数，默认 `1800`
+- `upgrade_poll_interval`: 升级运行期间轮询日志的间隔秒数，默认 `10`
+- `upgrade_poll_timeout`: 等待 `apt-get` 结束的秒数，默认 `1800`
+- `upgrade_work_dir`: 存放 apt 日志和状态文件的目录，默认 `/var/tmp/ansible-upgrade-os-packages`
 
 ## 用法
 
@@ -57,6 +75,16 @@ ansible-playbook \
   -e target_hosts=ubuntu \
   -e upgrade_mode=dist \
   -e autoremove_packages=true
+```
+
+如果需要多台主机并行升级：
+
+```bash
+ansible-playbook \
+  -i inventory.ini \
+  ansible-recipes/upgrade-os-packages/playbook.yml \
+  -e target_hosts=ubuntu \
+  -e upgrade_batch_size=5
 ```
 
 如果升级后需要自动重启：
@@ -82,6 +110,8 @@ ansible-playbook \
 ## 重要提醒
 
 - 当前这个 recipe 只支持 Ubuntu，遇到其他 Linux 发行版会直接失败。
-- playbook 使用 `serial: 1`，默认按主机逐台升级。
+- playbook 默认 `upgrade_batch_size=1`，即按主机逐台升级。调大该值即可并行升级多台主机；某台主机失败只会停止该主机自己的升级。
 - `upgrade_mode=dist` 可能会为了满足依赖而安装或移除软件包，使用前应明确接受这个行为。
+- 后台执行的 `apt-get` 是非交互式的，并会保留现有配置文件（`--force-confdef --force-confold`）。
+- 轮询循环最多允许 200 次轮询。请让 `upgrade_poll_timeout / upgrade_poll_interval` 保持在 200 以内；升级时间更长时调大 `upgrade_poll_interval`。
 - 默认情况下，即使升级后留下 `/var/run/reboot-required`，recipe 也不会自动重启主机。

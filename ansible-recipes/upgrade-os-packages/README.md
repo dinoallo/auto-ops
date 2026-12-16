@@ -2,20 +2,34 @@
 
 Chinese version: `README.zh-CN.md`
 
-This recipe upgrades installed operating system packages on Ubuntu hosts with `apt`. It currently supports Ubuntu only and runs one host at a time to reduce the blast radius of package changes and optional reboots.
+This recipe upgrades installed operating system packages on Ubuntu hosts with `apt`. It currently supports Ubuntu only and defaults to one host at a time to reduce the blast radius of package changes and optional reboots, and supports parallel batches through `upgrade_batch_size`.
 
 ## Files
 
 - `playbook.yml`: the recipe playbook
+- `poll-upgrade.yml`: task file used to follow the background `apt-get` log
 
 ## What This Recipe Does
 
 1. Validates that the target hosts are Ubuntu systems that use `apt`.
 2. Refreshes the local apt package index.
-3. Upgrades installed packages with a regular upgrade by default.
-4. Optionally runs `autoremove` and `autoclean`.
-5. Checks whether `/var/run/reboot-required` exists after the upgrade.
-6. Optionally reboots the host when a reboot is required.
+3. Shows the pending upgrade plan, including the packages that will be upgraded.
+4. Starts `apt-get` in the background with a regular upgrade by default, then follows its log and prints new lines until the upgrade finishes.
+5. Optionally runs `autoremove` and `autoclean`.
+6. Checks whether `/var/run/reboot-required` exists after the upgrade.
+7. Optionally reboots the host when a reboot is required.
+
+## Upgrade Output
+
+The playbook prints the pending upgrade plan before the upgrade starts. The upgrade itself runs as a detached `apt-get` process that writes its output to `apt-upgrade.log` inside `upgrade_work_dir`, so it keeps running even if the Ansible connection drops.
+
+While `apt-get` runs, the playbook polls that log every `upgrade_poll_interval` seconds and prints the lines that were added since the previous poll. Package downloads, unpacking, and configuration therefore appear in the playbook output as they happen instead of only after the upgrade task finishes.
+
+With the default `upgrade_mode=yes` the background command is `apt-get upgrade --with-new-pkgs`; `upgrade_mode=dist` uses `apt-get dist-upgrade`.
+
+The poll loop uses recursive task includes, which Ansible limits to roughly 250 levels. The recipe validates that `upgrade_poll_timeout / upgrade_poll_interval` stays at or below 200 polls; increase `upgrade_poll_interval` to follow longer upgrades. On success the work directory is removed. When the upgrade fails or times out, the directory is kept and the error message points to the full log.
+
+In `--check` mode the background upgrade is skipped and only the pending plan is shown. When `upgrade_batch_size` is greater than 1, output from the hosts in the batch is interleaved as usual for Ansible.
 
 ## Requirements
 
@@ -30,12 +44,16 @@ No additional variables are required for a basic run.
 
 - `target_hosts`: target host group, defaults to `all`
 - `upgrade_mode`: apt upgrade mode, allowed values are `yes` and `dist`, defaults to `yes`
+- `upgrade_batch_size`: number of hosts upgraded in parallel per batch, defaults to `1`
 - `apt_cache_valid_time`: seconds before Ansible refreshes apt metadata again, defaults to `3600`
 - `apt_lock_timeout`: seconds to wait for the apt/dpkg lock, defaults to `300`
 - `autoremove_packages`: whether to run `apt autoremove`, defaults to `false`
 - `autoclean_packages`: whether to run `apt autoclean`, defaults to `false`
 - `reboot_if_required`: whether to reboot when `/var/run/reboot-required` exists, defaults to `false`
 - `reboot_timeout`: seconds to wait for the host to come back after a reboot, defaults to `1800`
+- `upgrade_poll_interval`: seconds between log polls while the upgrade runs, defaults to `10`
+- `upgrade_poll_timeout`: seconds to wait for `apt-get` to finish, defaults to `1800`
+- `upgrade_work_dir`: directory for the apt log and state files, defaults to `/var/tmp/ansible-upgrade-os-packages`
 
 ## Usage
 
@@ -57,6 +75,16 @@ ansible-playbook \
   -e target_hosts=ubuntu \
   -e upgrade_mode=dist \
   -e autoremove_packages=true
+```
+
+To upgrade several hosts in parallel:
+
+```bash
+ansible-playbook \
+  -i inventory.ini \
+  ansible-recipes/upgrade-os-packages/playbook.yml \
+  -e target_hosts=ubuntu \
+  -e upgrade_batch_size=5
 ```
 
 To reboot hosts automatically when the upgrade requires it:
@@ -82,6 +110,8 @@ ansible-playbook \
 ## Important Warnings
 
 - This recipe currently supports Ubuntu hosts only. It fails fast on other Linux distributions.
-- The playbook runs with `serial: 1`, so hosts are upgraded one at a time by design.
+- The playbook defaults to `upgrade_batch_size=1`, so hosts are upgraded one at a time by design. Increase it to upgrade several hosts in parallel; a failed host only stops its own upgrade.
 - `upgrade_mode=dist` can install or remove packages to satisfy dependencies. Use it intentionally.
+- The background `apt-get` run is non-interactive and keeps existing configuration files (`--force-confdef --force-confold`).
+- The poll loop allows at most 200 polls. Keep `upgrade_poll_timeout / upgrade_poll_interval` at or below 200, and raise `upgrade_poll_interval` for upgrades that take longer.
 - By default the recipe does not reboot the host even when the upgrade leaves `/var/run/reboot-required` behind.

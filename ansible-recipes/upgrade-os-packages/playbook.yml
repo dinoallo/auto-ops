@@ -3,7 +3,7 @@
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: true
-  serial: 1
+  serial: "{{ upgrade_batch_size_effective | int }}"
   vars:
     upgrade_mode_effective: "{{ upgrade_mode | default('yes') }}"
     apt_cache_valid_time_effective: "{{ apt_cache_valid_time | default(3600) }}"
@@ -12,6 +12,16 @@
     autoclean_packages_effective: "{{ autoclean_packages | default(false) }}"
     reboot_if_required_effective: "{{ reboot_if_required | default(false) }}"
     reboot_timeout_effective: "{{ reboot_timeout | default(1800) }}"
+    upgrade_batch_size_effective: "{{ upgrade_batch_size | default(1) }}"
+    upgrade_poll_interval_effective: "{{ upgrade_poll_interval | default(10) }}"
+    upgrade_poll_timeout_effective: "{{ upgrade_poll_timeout | default(1800) }}"
+    upgrade_work_dir_effective: "{{ upgrade_work_dir | default('/var/tmp/ansible-upgrade-os-packages') }}"
+    upgrade_log_path: "{{ upgrade_work_dir_effective }}/apt-upgrade.log"
+    upgrade_pid_file: "{{ upgrade_work_dir_effective }}/apt-upgrade.pid"
+    upgrade_exit_file: "{{ upgrade_work_dir_effective }}/apt-upgrade.exit"
+    upgrade_poll_max_rounds: >-
+      {{ (upgrade_poll_timeout_effective | int + upgrade_poll_interval_effective | int - 1)
+      // (upgrade_poll_interval_effective | int) }}
 
   pre_tasks:
     - name: Validate recipe variables
@@ -21,9 +31,17 @@
           - apt_cache_valid_time_effective | int >= 0
           - apt_lock_timeout_effective | int > 0
           - reboot_timeout_effective | int > 0
+          - upgrade_batch_size_effective | int >= 1
+          - upgrade_poll_interval_effective | int > 0
+          - upgrade_poll_timeout_effective | int > 0
+          - upgrade_poll_max_rounds | int <= 200
         fail_msg: >-
           Supported upgrade_mode values are yes and dist.
-          apt_cache_valid_time must be >= 0, and timeout values must be > 0.
+          apt_cache_valid_time must be >= 0, upgrade_batch_size must be >= 1,
+          and timeout values must be > 0.
+          upgrade_poll_timeout divided by upgrade_poll_interval must not exceed
+          200 polls because Ansible limits recursive task includes.
+          Increase upgrade_poll_interval to follow longer upgrades.
       run_once: true
 
     - name: Ensure the target host runs Ubuntu with apt
@@ -44,11 +62,93 @@
         cache_valid_time: "{{ apt_cache_valid_time_effective | int }}"
         lock_timeout: "{{ apt_lock_timeout_effective | int }}"
 
-    - name: Upgrade installed packages
+    - name: Show the pending package upgrade plan
       ansible.builtin.apt:
         upgrade: "{{ upgrade_mode_effective }}"
         lock_timeout: "{{ apt_lock_timeout_effective | int }}"
-      register: ubuntu_package_upgrade
+      check_mode: true
+      register: ubuntu_package_upgrade_plan
+      changed_when: false
+
+    - name: Display the pending package upgrade plan
+      ansible.builtin.debug:
+        var: ubuntu_package_upgrade_plan.stdout_lines
+
+    - name: Run the package upgrade in the background and follow its log
+      when: not ansible_check_mode
+      block:
+        - name: Ensure the upgrade work directory exists
+          ansible.builtin.file:
+            path: "{{ upgrade_work_dir_effective }}"
+            state: directory
+            mode: "0700"
+
+        - name: Start apt-get in the background
+          ansible.builtin.shell: |
+            set -eu
+            log="{{ upgrade_log_path }}"
+            pid_file="{{ upgrade_pid_file }}"
+            exit_file="{{ upgrade_exit_file }}"
+            rm -f "$log" "$pid_file" "$exit_file"
+            nohup setsid bash -c "
+              echo \$\$ > '$pid_file'
+              export DEBIAN_FRONTEND=noninteractive
+              export LC_ALL=C
+              apt-get -y \
+                -o DPkg::Lock::Timeout={{ apt_lock_timeout_effective | int }} \
+                -o Dpkg::Options::=--force-confdef \
+                -o Dpkg::Options::=--force-confold \
+                {{ 'dist-upgrade' if upgrade_mode_effective == 'dist' else 'upgrade --with-new-pkgs' }} \
+                > '$log' 2>&1 < /dev/null
+              echo \$? > '$exit_file'
+            " > /dev/null 2>&1 &
+            for _ in $(seq 1 100); do
+              [ -s "$pid_file" ] && break
+              sleep 0.1
+            done
+            [ -s "$pid_file" ] || { echo "apt-get did not start in the background" >&2; exit 1; }
+            cat "$pid_file"
+            date +%s
+          register: upgrade_start
+          changed_when: false
+
+        - name: Record the background apt-get process ID and start time
+          ansible.builtin.set_fact:
+            upgrade_pid: "{{ upgrade_start.stdout_lines[-2] | trim }}"
+            upgrade_poll_started_at: "{{ upgrade_start.stdout_lines[-1] | int }}"
+
+        - name: Follow the package upgrade log until apt-get finishes
+          ansible.builtin.include_tasks: poll-upgrade.yml
+
+        - name: Fail when the package upgrade did not finish cleanly
+          ansible.builtin.fail:
+            msg: >-
+              {% if upgrade_poll_elapsed | int >= upgrade_poll_timeout_effective | int %}
+              Timed out after {{ upgrade_poll_elapsed }} seconds waiting for apt-get.
+              It may still be running with PID {{ upgrade_pid }}.
+              Follow {{ upgrade_log_path }} for progress.
+              {% elif upgrade_exit_code == 'none' %}
+              apt-get stopped without writing an exit code.
+              Check {{ upgrade_log_path }}.
+              {% else %}
+              apt-get exited with code {{ upgrade_exit_code }}.
+              Review the log output above and {{ upgrade_log_path }}.
+              {% endif %}
+          when: >-
+            upgrade_poll_elapsed | int >= upgrade_poll_timeout_effective | int
+            or upgrade_exit_code | default('none') == 'none'
+            or upgrade_exit_code | default('1') | int != 0
+
+        - name: Report whether the package upgrade changed any packages
+          ansible.builtin.shell: grep -Eq '^[1-9][0-9]* upgraded,' "{{ upgrade_log_path }}"
+          register: upgrade_changed_check
+          changed_when: upgrade_changed_check.rc == 0
+          failed_when: false
+
+        - name: Remove the upgrade work directory
+          ansible.builtin.file:
+            path: "{{ upgrade_work_dir_effective }}"
+            state: absent
 
     - name: Remove packages that are no longer required
       ansible.builtin.apt:
@@ -79,7 +179,12 @@
       ansible.builtin.debug:
         msg: >-
           Finished package upgrades on {{ inventory_hostname }} with upgrade_mode={{ upgrade_mode_effective }}.
-          packages_changed={{ ubuntu_package_upgrade.changed }}.
+          {% if ansible_check_mode %}
+          Check mode: no packages were upgraded. The pending plan above shows what would change.
+          {% else %}
+          apt-get exit code: {{ upgrade_exit_code }}.
+          packages_changed={{ upgrade_changed_check.rc == 0 }}.
+          {% endif %}
           reboot_required={{ reboot_required_file.stat.exists | default(false) }}.
           {% if reboot_if_required_effective | bool and reboot_required_file.stat.exists | default(false) %}
           The host was rebooted.
