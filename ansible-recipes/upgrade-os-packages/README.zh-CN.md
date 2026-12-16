@@ -13,11 +13,12 @@
 
 1. 校验目标主机确实是使用 `apt` 的 Ubuntu 系统。
 2. 刷新本地 apt 软件包索引。
-3. 显示待升级的软件包计划，包括将要升级的软件包。
-4. 默认在后台启动一次常规的 `apt-get` 升级，持续跟踪日志并实时打印新增内容，直到升级结束。
-5. 可选执行 `autoremove` 和 `autoclean`。
-6. 升级后检查 `/var/run/reboot-required` 是否存在。
-7. 当检测到需要重启时，可选自动重启主机。
+3. 检查内核元包（默认 `linux-image-generic`）是否已安装，缺失时自动安装。
+4. 显示待升级的软件包计划，包括将要升级的软件包。
+5. 默认在后台启动一次常规的 `apt-get` 升级，持续跟踪日志并实时打印新增内容，直到升级结束。
+6. 可选执行 `autoremove` 和 `autoclean`。
+7. 升级后检查 `/var/run/reboot-required` 是否存在。
+8. 当检测到需要重启时，可选自动重启主机。
 
 ## 升级输出
 
@@ -30,6 +31,12 @@ playbook 会在升级开始前打印待升级的软件包计划。升级本身�
 轮询循环使用递归的 task include，Ansible 对此大约有 250 层的限制。recipe 会校验 `upgrade_poll_timeout / upgrade_poll_interval` 不超过 200 次轮询；如果升级时间更长，请调大 `upgrade_poll_interval`。升级成功后会删除工作目录；升级失败或超时则会保留该目录，并在错误信息中给出完整日志的路径。
 
 在 `--check` 模式下不会执行后台升级，只会显示待升级计划。当 `upgrade_batch_size` 大于 1 时，同一批主机的输出会像 Ansible 通常的行为一样交错显示。
+
+## 内核升级
+
+Ubuntu 只有在存在内核元包时才会安装新的内核版本。这个 recipe 会检查 `linux-image-generic`（可通过 `upgrade_kernel_metapackage` 配置），缺失时会安装它，因为没有它 `apt-get upgrade` 只会保留当前内核版本。元包安装与升级在同一个后台 `apt-get` 进程中执行，因此进度也会出现在日志输出里。
+
+如果系统使用其他内核分支（例如 `linux-image-virtual`、`linux-image-aws` 或 HWE 元包），请把 `upgrade_kernel_metapackage` 设置为对应的包，或设置 `upgrade_ensure_kernel_metapackage=false`，只报告缺失而不自动安装。
 
 ## 前置要求
 
@@ -54,6 +61,8 @@ playbook 会在升级开始前打印待升级的软件包计划。升级本身�
 - `upgrade_poll_interval`: 升级运行期间轮询日志的间隔秒数，默认 `10`
 - `upgrade_poll_timeout`: 等待 `apt-get` 结束的秒数，默认 `1800`
 - `upgrade_work_dir`: 存放 apt 日志和状态文件的目录，默认 `/var/tmp/ansible-upgrade-os-packages`
+- `upgrade_kernel_metapackage`: 升级前检查的内核元包，默认 `linux-image-generic`
+- `upgrade_ensure_kernel_metapackage`: 元包缺失时是否自动安装，默认 `true`
 
 ## 用法
 
@@ -113,5 +122,6 @@ ansible-playbook \
 - playbook 默认 `upgrade_batch_size=1`，即按主机逐台升级。调大该值即可并行升级多台主机；某台主机失败只会停止该主机自己的升级。
 - `upgrade_mode=dist` 可能会为了满足依赖而安装或移除软件包，使用前应明确接受这个行为。
 - 后台执行的 `apt-get` 是非交互式的，并会保留现有配置文件（`--force-confdef --force-confold`）。
+- 内核元包检查默认使用 `linux-image-generic`。如果系统使用其他内核分支，请把 `upgrade_kernel_metapackage` 设置为对应的包，或用 `upgrade_ensure_kernel_metapackage=false` 关闭检查。
 - 轮询循环最多允许 200 次轮询。请让 `upgrade_poll_timeout / upgrade_poll_interval` 保持在 200 以内；升级时间更长时调大 `upgrade_poll_interval`。
 - 默认情况下，即使升级后留下 `/var/run/reboot-required`，recipe 也不会自动重启主机。

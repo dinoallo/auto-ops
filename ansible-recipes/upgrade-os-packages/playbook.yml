@@ -16,6 +16,8 @@
     upgrade_poll_interval_effective: "{{ upgrade_poll_interval | default(10) }}"
     upgrade_poll_timeout_effective: "{{ upgrade_poll_timeout | default(1800) }}"
     upgrade_work_dir_effective: "{{ upgrade_work_dir | default('/var/tmp/ansible-upgrade-os-packages') }}"
+    upgrade_kernel_metapackage_effective: "{{ upgrade_kernel_metapackage | default('linux-image-generic') }}"
+    upgrade_ensure_kernel_metapackage_effective: "{{ upgrade_ensure_kernel_metapackage | default(true) }}"
     upgrade_log_path: "{{ upgrade_work_dir_effective }}/apt-upgrade.log"
     upgrade_pid_file: "{{ upgrade_work_dir_effective }}/apt-upgrade.pid"
     upgrade_exit_file: "{{ upgrade_work_dir_effective }}/apt-upgrade.exit"
@@ -35,10 +37,11 @@
           - upgrade_poll_interval_effective | int > 0
           - upgrade_poll_timeout_effective | int > 0
           - upgrade_poll_max_rounds | int <= 200
+          - upgrade_kernel_metapackage_effective | length > 0
         fail_msg: >-
           Supported upgrade_mode values are yes and dist.
           apt_cache_valid_time must be >= 0, upgrade_batch_size must be >= 1,
-          and timeout values must be > 0.
+          and timeout values must be > 0. upgrade_kernel_metapackage must not be empty.
           upgrade_poll_timeout divided by upgrade_poll_interval must not exceed
           200 polls because Ansible limits recursive task includes.
           Increase upgrade_poll_interval to follow longer upgrades.
@@ -62,6 +65,28 @@
         cache_valid_time: "{{ apt_cache_valid_time_effective | int }}"
         lock_timeout: "{{ apt_lock_timeout_effective | int }}"
 
+    - name: Gather the installed package list
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Check the kernel metapackage
+      ansible.builtin.set_fact:
+        upgrade_kernel_metapackage_present: "{{ upgrade_kernel_metapackage_effective in ansible_facts.packages }}"
+        upgrade_kernel_metapackage_needed: "{{ upgrade_ensure_kernel_metapackage_effective | bool and upgrade_kernel_metapackage_effective not in ansible_facts.packages }}"
+
+    - name: Report the kernel metapackage status
+      ansible.builtin.debug:
+        msg: >-
+          {{ upgrade_kernel_metapackage_effective }}:
+          {% if upgrade_kernel_metapackage_present | bool %}
+          already installed; new kernel versions can be pulled in by the upgrade.
+          {% elif upgrade_ensure_kernel_metapackage_effective | bool %}
+          {% if ansible_check_mode %}missing; would be installed by the upgrade.{% else %}missing; will be installed by the background upgrade before the package upgrade.{% endif %}
+          {% else %}
+          missing; new kernel versions will NOT be installed by this upgrade.
+          Set upgrade_ensure_kernel_metapackage=true to install it automatically.
+          {% endif %}
+
     - name: Show the pending package upgrade plan
       ansible.builtin.apt:
         upgrade: "{{ upgrade_mode_effective }}"
@@ -83,25 +108,43 @@
             state: directory
             mode: "0700"
 
-        - name: Start apt-get in the background
+        - name: Create the background upgrade script
+          ansible.builtin.copy:
+            dest: "{{ upgrade_work_dir_effective }}/run-upgrade.sh"
+            mode: "0700"
+            content: |
+              #!/bin/bash
+              set -u
+              echo $$ > "{{ upgrade_pid_file }}"
+              export DEBIAN_FRONTEND=noninteractive
+              export LC_ALL=C
+              if [ "{{ upgrade_kernel_metapackage_needed | bool | lower }}" = "true" ]; then
+                apt-get -y \
+                  -o DPkg::Lock::Timeout={{ apt_lock_timeout_effective | int }} \
+                  -o Dpkg::Options::=--force-confdef \
+                  -o Dpkg::Options::=--force-confold \
+                  install "{{ upgrade_kernel_metapackage_effective }}" > "{{ upgrade_log_path }}" 2>&1 < /dev/null
+                rc=$?
+                if [ "$rc" -ne 0 ]; then
+                  echo "$rc" > "{{ upgrade_exit_file }}"
+                  exit "$rc"
+                fi
+              fi
+              apt-get -y \
+                -o DPkg::Lock::Timeout={{ apt_lock_timeout_effective | int }} \
+                -o Dpkg::Options::=--force-confdef \
+                -o Dpkg::Options::=--force-confold \
+                {{ 'dist-upgrade' if upgrade_mode_effective == 'dist' else 'upgrade --with-new-pkgs' }} >> "{{ upgrade_log_path }}" 2>&1 < /dev/null
+              echo $? > "{{ upgrade_exit_file }}"
+
+        - name: Start the upgrade script in the background
           ansible.builtin.shell: |
             set -eu
             log="{{ upgrade_log_path }}"
             pid_file="{{ upgrade_pid_file }}"
             exit_file="{{ upgrade_exit_file }}"
             rm -f "$log" "$pid_file" "$exit_file"
-            nohup setsid bash -c "
-              echo \$\$ > '$pid_file'
-              export DEBIAN_FRONTEND=noninteractive
-              export LC_ALL=C
-              apt-get -y \
-                -o DPkg::Lock::Timeout={{ apt_lock_timeout_effective | int }} \
-                -o Dpkg::Options::=--force-confdef \
-                -o Dpkg::Options::=--force-confold \
-                {{ 'dist-upgrade' if upgrade_mode_effective == 'dist' else 'upgrade --with-new-pkgs' }} \
-                > '$log' 2>&1 < /dev/null
-              echo \$? > '$exit_file'
-            " > /dev/null 2>&1 &
+            nohup setsid bash "{{ upgrade_work_dir_effective }}/run-upgrade.sh" > /dev/null 2>&1 &
             for _ in $(seq 1 100); do
               [ -s "$pid_file" ] && break
               sleep 0.1
@@ -140,7 +183,10 @@
             or upgrade_exit_code | default('1') | int != 0
 
         - name: Report whether the package upgrade changed any packages
-          ansible.builtin.shell: grep -Eq '^[1-9][0-9]* upgraded,' "{{ upgrade_log_path }}"
+          ansible.builtin.shell: >-
+            grep -Eq
+            '^([1-9][0-9]* upgraded,|[0-9]+ upgraded, [1-9][0-9]* newly installed,|[0-9]+ upgraded, [0-9]+ newly installed, [1-9][0-9]* to remove)'
+            "{{ upgrade_log_path }}"
           register: upgrade_changed_check
           changed_when: upgrade_changed_check.rc == 0
           failed_when: false
@@ -184,6 +230,11 @@
           {% else %}
           apt-get exit code: {{ upgrade_exit_code }}.
           packages_changed={{ upgrade_changed_check.rc == 0 }}.
+          {% endif %}
+          kernel_metapackage={{ upgrade_kernel_metapackage_effective }}:
+          {% if upgrade_kernel_metapackage_present | bool %}installed.
+          {% elif upgrade_kernel_metapackage_needed | bool and not ansible_check_mode %}installed by this run.
+          {% else %}missing.
           {% endif %}
           reboot_required={{ reboot_required_file.stat.exists | default(false) }}.
           {% if reboot_if_required_effective | bool and reboot_required_file.stat.exists | default(false) %}

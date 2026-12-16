@@ -13,11 +13,12 @@ This recipe upgrades installed operating system packages on Ubuntu hosts with `a
 
 1. Validates that the target hosts are Ubuntu systems that use `apt`.
 2. Refreshes the local apt package index.
-3. Shows the pending upgrade plan, including the packages that will be upgraded.
-4. Starts `apt-get` in the background with a regular upgrade by default, then follows its log and prints new lines until the upgrade finishes.
-5. Optionally runs `autoremove` and `autoclean`.
-6. Checks whether `/var/run/reboot-required` exists after the upgrade.
-7. Optionally reboots the host when a reboot is required.
+3. Checks whether the kernel metapackage (`linux-image-generic` by default) is installed and installs it when missing.
+4. Shows the pending upgrade plan, including the packages that will be upgraded.
+5. Starts `apt-get` in the background with a regular upgrade by default, then follows its log and prints new lines until the upgrade finishes.
+6. Optionally runs `autoremove` and `autoclean`.
+7. Checks whether `/var/run/reboot-required` exists after the upgrade.
+8. Optionally reboots the host when a reboot is required.
 
 ## Upgrade Output
 
@@ -30,6 +31,12 @@ With the default `upgrade_mode=yes` the background command is `apt-get upgrade -
 The poll loop uses recursive task includes, which Ansible limits to roughly 250 levels. The recipe validates that `upgrade_poll_timeout / upgrade_poll_interval` stays at or below 200 polls; increase `upgrade_poll_interval` to follow longer upgrades. On success the work directory is removed. When the upgrade fails or times out, the directory is kept and the error message points to the full log.
 
 In `--check` mode the background upgrade is skipped and only the pending plan is shown. When `upgrade_batch_size` is greater than 1, output from the hosts in the batch is interleaved as usual for Ansible.
+
+## Kernel Upgrades
+
+Ubuntu only installs new kernel versions when a kernel metapackage is present. This recipe checks for `linux-image-generic` (configurable with `upgrade_kernel_metapackage`) and installs it when missing, because without it `apt-get upgrade` keeps the existing kernel version. The metapackage install runs in the same background `apt-get` process, so its progress appears in the log output as well.
+
+Systems that use a different kernel flavor, such as `linux-image-virtual`, `linux-image-aws`, or an HWE metapackage, should set `upgrade_kernel_metapackage` to the matching package, or set `upgrade_ensure_kernel_metapackage=false` to only report the missing metapackage.
 
 ## Requirements
 
@@ -54,6 +61,8 @@ No additional variables are required for a basic run.
 - `upgrade_poll_interval`: seconds between log polls while the upgrade runs, defaults to `10`
 - `upgrade_poll_timeout`: seconds to wait for `apt-get` to finish, defaults to `1800`
 - `upgrade_work_dir`: directory for the apt log and state files, defaults to `/var/tmp/ansible-upgrade-os-packages`
+- `upgrade_kernel_metapackage`: kernel metapackage to check before upgrading, defaults to `linux-image-generic`
+- `upgrade_ensure_kernel_metapackage`: whether to install the kernel metapackage when missing, defaults to `true`
 
 ## Usage
 
@@ -113,5 +122,6 @@ ansible-playbook \
 - The playbook defaults to `upgrade_batch_size=1`, so hosts are upgraded one at a time by design. Increase it to upgrade several hosts in parallel; a failed host only stops its own upgrade.
 - `upgrade_mode=dist` can install or remove packages to satisfy dependencies. Use it intentionally.
 - The background `apt-get` run is non-interactive and keeps existing configuration files (`--force-confdef --force-confold`).
+- The kernel metapackage check uses `linux-image-generic` by default. On systems with another kernel flavor, set `upgrade_kernel_metapackage` accordingly or disable the check with `upgrade_ensure_kernel_metapackage=false`.
 - The poll loop allows at most 200 polls. Keep `upgrade_poll_timeout / upgrade_poll_interval` at or below 200, and raise `upgrade_poll_interval` for upgrades that take longer.
 - By default the recipe does not reboot the host even when the upgrade leaves `/var/run/reboot-required` behind.
