@@ -1,0 +1,160 @@
+---
+- name: Apply a hotfix kernel module to hosts running a selected kernel
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+  any_errors_fatal: "{{ strict_unload_effective }}"
+
+  vars:
+    default_kernel_versions:
+      - 5.15.0-217-generic
+      - 6.8.0-163-generic
+      - 6.8.0-1081-gcp
+      - 5.15.0-1128-gcp
+      - 7.0.0-1022-gcp
+    kernel_version_effective: "{{ kernel_version | default('') | trim }}"
+    kernel_versions_effective: >-
+      {{ (kernel_versions | default('') | string | split(',') | map('trim') | reject('equalto', '') | list)
+         if kernel_versions is defined and kernel_versions is string
+         else ((kernel_versions | map('trim') | reject('equalto', '') | list)
+               if kernel_versions is defined
+               else ([kernel_version_effective]
+                     if kernel_version_effective | length > 0
+                     else default_kernel_versions)) }}
+    module_name_effective: "{{ module_name | default('tls') | trim }}"
+    module_src_dir_effective: "{{ module_src_dir | default('') | trim }}"
+    module_src_subdir_effective: "{{ module_src_subdir | default(ansible_distribution_release ~ '-' ~ ansible_kernel) }}"
+    module_src_filename_effective: "{{ module_src_filename | default(module_name_effective ~ '.ko') }}"
+    module_src_effective: "{{ module_src_dir_effective }}/{{ module_src_subdir_effective }}/{{ module_src_filename_effective }}"
+    module_dest_effective: "{{ module_dest | default('/lib/modules/' ~ ansible_kernel ~ '/updates/' ~ module_name_effective ~ '.ko') }}"
+    strict_unload_effective: "{{ strict_unload | default(false) | bool }}"
+
+  pre_tasks:
+    - name: Validate recipe variables
+      ansible.builtin.assert:
+        that:
+          - kernel_versions_effective | length > 0
+          - module_name_effective is string and module_name_effective | length > 0
+          - module_src_dir_effective is string and module_src_dir_effective.startswith('/')
+          - module_dest_effective is string and module_dest_effective | length > 0
+        fail_msg: >-
+          Pass module_src_dir as an absolute local directory, for example
+          -e module_src_dir=/root/cve_2026_145930/out/modules.
+          If you set kernel_version or kernel_versions, select at least one release;
+          otherwise the script's default kernel releases are used.
+
+    - name: Report hosts excluded by the kernel version filter
+      ansible.builtin.debug:
+        msg: >-
+          Skipping {{ inventory_hostname }}: running kernel {{ ansible_kernel }}
+          is not in [{{ kernel_versions_effective | join(', ') }}].
+      when: ansible_kernel not in kernel_versions_effective
+
+  tasks:
+    - name: Apply the hotfix module when the running kernel matches
+      when: ansible_kernel in kernel_versions_effective
+      block:
+        - name: Report the matched kernel and source file
+          ansible.builtin.debug:
+            msg: >-
+              Applying {{ module_name_effective }} hotfix on {{ inventory_hostname }}:
+              kernel={{ ansible_kernel }},
+              source={{ module_src_effective }},
+              destination={{ module_dest_effective }}.
+
+        - name: Check the module file on the controller
+          ansible.builtin.stat:
+            path: "{{ module_src_effective }}"
+          delegate_to: localhost
+          become: false
+          register: module_src_stat
+
+        - name: Fail when the module file is missing
+          ansible.builtin.assert:
+            that:
+              - module_src_stat.stat.exists
+              - module_src_stat.stat.isreg
+            fail_msg: >-
+              Module file does not exist or is not a regular file on the controller:
+              {{ module_src_effective }}.
+              Expected layout: {{ module_src_dir_effective }}/{{ ansible_distribution_release }}-{{ ansible_kernel }}/{{ module_name_effective }}.ko.
+              Override module_src_subdir or module_src_filename if your build output differs.
+
+        - name: Ensure the kernel updates directory exists
+          ansible.builtin.file:
+            path: "{{ module_dest_effective | dirname }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Install the hotfix module
+          ansible.builtin.copy:
+            src: "{{ module_src_effective }}"
+            dest: "{{ module_dest_effective }}"
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Run depmod for the running kernel
+          ansible.builtin.command:
+            argv:
+              - depmod
+              - -a
+              - "{{ ansible_kernel }}"
+          changed_when: true
+
+        - name: Check whether the module is currently loaded
+          ansible.builtin.stat:
+            path: "/sys/module/{{ module_name_effective | replace('-', '_') }}"
+          register: module_sysfs
+
+        - name: Unload the module when it is loaded
+          ansible.builtin.command:
+            argv:
+              - rmmod
+              - "{{ module_name_effective }}"
+          register: module_unload
+          when: module_sysfs.stat.exists
+          failed_when: strict_unload_effective | bool and module_unload.rc != 0
+          changed_when: module_unload.rc | default(1) == 0
+
+        - name: Report an ignored unload failure
+          ansible.builtin.debug:
+            msg: >-
+              rmmod {{ module_name_effective }} failed on {{ inventory_hostname }}
+              (rc={{ module_unload.rc | default('unknown') }}{% if module_unload.stderr | default('') | trim | length > 0 %}, stderr={{ module_unload.stderr | trim }}{% endif %}).
+              The module is probably in use, so the old module stays loaded and a
+              reboot is required to activate the hotfix. Continuing in loose mode.
+          when:
+            - module_sysfs.stat.exists
+            - module_unload.rc | default(0) != 0
+            - not strict_unload_effective | bool
+
+        - name: Determine whether the module can be loaded fresh
+          ansible.builtin.set_fact:
+            module_can_load: "{{ not module_sysfs.stat.exists or module_unload.rc | default(1) == 0 }}"
+
+        - name: Load the module
+          ansible.builtin.command:
+            argv:
+              - modprobe
+              - "{{ module_name_effective }}"
+          changed_when: module_can_load | bool
+
+        - name: Read the loaded module srcversion
+          ansible.builtin.command:
+            argv:
+              - cat
+              - "/sys/module/{{ module_name_effective | replace('-', '_') }}/srcversion"
+          register: module_srcversion
+          changed_when: false
+          failed_when: false
+
+        - name: Report the loaded module srcversion
+          ansible.builtin.debug:
+            msg: >-
+              {{ inventory_hostname }}: {{ module_name_effective }} srcversion={{
+                 module_srcversion.stdout | default('') | trim
+                 if module_srcversion.rc | default(1) == 0 and module_srcversion.stdout is defined and not (module_srcversion.skipped | default(false))
+                 else 'unavailable' }}

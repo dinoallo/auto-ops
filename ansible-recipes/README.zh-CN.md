@@ -365,6 +365,14 @@ ansible-playbook \
 
 更详细的说明见 `ansible-recipes/upgrade-os-packages/README.md`。
 
+### apply-hotfix-kernel-module
+
+把本地构建的内核模块热修复安装到 `/lib/modules/<运行中内核>/updates/`，执行 `depmod`，重新加载模块并输出 `srcversion`。只有运行中内核与所选版本一致的主机才会被修改。
+
+路径：`ansible-recipes/apply-hotfix-kernel-module/playbook.yml`
+
+更详细的说明见 `ansible-recipes/apply-hotfix-kernel-module/README.zh-CN.md`。
+
 ### safely-copying-files
 
 路径：`ansible-recipes/safely-copying-files/playbook.yml`
