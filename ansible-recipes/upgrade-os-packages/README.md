@@ -32,6 +32,12 @@ The poll loop uses recursive task includes, which Ansible limits to roughly 250 
 
 In `--check` mode the background upgrade is skipped and only the pending plan is shown. When `upgrade_batch_size` is greater than 1, output from the hosts in the batch is interleaved as usual for Ansible.
 
+## Apt Index Refresh
+
+The recipe runs `apt-get update` directly instead of the `apt` module's `update_cache` option. python-apt, which the module uses, treats a failed repository download as fatal even when `apt-get update` reports it only as a warning and exits 0. Running `apt-get update` directly matches manual behavior and lets the upgrade continue with the available package indexes. Any `W:` or `Err:` lines from the refresh are printed so repository problems remain visible.
+
+The index is refreshed on every run, so the former `apt_cache_valid_time` option is no longer used.
+
 ## Kernel Upgrades
 
 Ubuntu only installs new kernel versions when a kernel metapackage is present. This recipe checks for `linux-image-generic` (configurable with `upgrade_kernel_metapackage`) and installs it when missing, because without it `apt-get upgrade` keeps the existing kernel version. The metapackage install runs in the same background `apt-get` process, so its progress appears in the log output as well.
@@ -52,7 +58,6 @@ No additional variables are required for a basic run.
 - `target_hosts`: target host group, defaults to `all`
 - `upgrade_mode`: apt upgrade mode, allowed values are `yes` and `dist`, defaults to `yes`
 - `upgrade_batch_size`: number of hosts upgraded in parallel per batch, defaults to `1`
-- `apt_cache_valid_time`: seconds before Ansible refreshes apt metadata again, defaults to `3600`
 - `apt_lock_timeout`: seconds to wait for the apt/dpkg lock, defaults to `300`
 - `autoremove_packages`: whether to run `apt autoremove`, defaults to `false`
 - `autoclean_packages`: whether to run `apt autoclean`, defaults to `false`

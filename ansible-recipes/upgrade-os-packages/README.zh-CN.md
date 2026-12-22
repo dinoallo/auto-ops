@@ -32,6 +32,12 @@ playbook 会在升级开始前打印待升级的软件包计划。升级本身�
 
 在 `--check` 模式下不会执行后台升级，只会显示待升级计划。当 `upgrade_batch_size` 大于 1 时，同一批主机的输出会像 Ansible 通常的行为一样交错显示。
 
+## apt 索引刷新
+
+这个 recipe 直接执行 `apt-get update`，而不是使用 apt 模块的 `update_cache` 选项。apt 模块依赖的 python-apt 会把仓库下载失败视为致命错误，即使 `apt-get update` 只输出警告并以状态码 0 退出也是如此。直接执行 `apt-get update` 与手动操作的行为一致，升级可以使用现有的软件包索引继续进行。刷新过程中出现的 `W:` 或 `Err:` 行会打印出来，方便发现软件源问题。
+
+每次运行都会刷新索引，因此不再使用原来的 `apt_cache_valid_time` 选项。
+
 ## 内核升级
 
 Ubuntu 只有在存在内核元包时才会安装新的内核版本。这个 recipe 会检查 `linux-image-generic`（可通过 `upgrade_kernel_metapackage` 配置），缺失时会安装它，因为没有它 `apt-get upgrade` 只会保留当前内核版本。元包安装与升级在同一个后台 `apt-get` 进程中执行，因此进度也会出现在日志输出里。
@@ -52,7 +58,6 @@ Ubuntu 只有在存在内核元包时才会安装新的内核版本。这个 rec
 - `target_hosts`: 目标主机组，默认 `all`
 - `upgrade_mode`: apt 升级模式，只允许 `yes` 和 `dist`，默认 `yes`
 - `upgrade_batch_size`: 每批并行升级的主机数量，默认 `1`
-- `apt_cache_valid_time`: apt 元数据在多少秒内视为仍然有效，默认 `3600`
 - `apt_lock_timeout`: 等待 apt/dpkg 锁的秒数，默认 `300`
 - `autoremove_packages`: 是否执行 `apt autoremove`，默认 `false`
 - `autoclean_packages`: 是否执行 `apt autoclean`，默认 `false`
