@@ -2,7 +2,7 @@
 - name: Apply a hotfix kernel module to hosts running a selected kernel
   hosts: "{{ target_hosts | default('all') }}"
   become: true
-  gather_facts: true
+  gather_facts: false
   any_errors_fatal: "{{ strict_unload_effective }}"
 
   vars:
@@ -28,8 +28,13 @@
     module_src_effective: "{{ module_src_dir_effective }}/{{ module_src_subdir_effective }}/{{ module_src_filename_effective }}"
     module_dest_effective: "{{ module_dest | default('/lib/modules/' ~ ansible_kernel ~ '/updates/' ~ module_name_effective ~ '.ko') }}"
     strict_unload_effective: "{{ strict_unload | default(false) | bool }}"
+    verify_fail_when_inactive_effective: "{{ verify_fail_when_inactive | default(false) | bool }}"
 
   pre_tasks:
+    - name: Gather facts
+      ansible.builtin.setup:
+      tags: [always]
+
     - name: Validate recipe variables
       ansible.builtin.assert:
         that:
@@ -42,6 +47,7 @@
           -e module_src_dir=/root/cve_2026_145930/out/modules.
           If you set kernel_version or kernel_versions, select at least one release;
           otherwise the script's default kernel releases are used.
+      tags: [always]
 
     - name: Report hosts excluded by the kernel version filter
       ansible.builtin.debug:
@@ -49,10 +55,12 @@
           Skipping {{ inventory_hostname }}: running kernel {{ ansible_kernel }}
           is not in [{{ kernel_versions_effective | join(', ') }}].
       when: ansible_kernel not in kernel_versions_effective
+      tags: [always]
 
   tasks:
     - name: Apply the hotfix module when the running kernel matches
       when: ansible_kernel in kernel_versions_effective
+      tags: [install]
       block:
         - name: Report the matched kernel and source file
           ansible.builtin.debug:
@@ -150,6 +158,7 @@
           register: module_srcversion
           changed_when: false
           failed_when: false
+          check_mode: false
 
         - name: Report the loaded module srcversion
           ansible.builtin.debug:
@@ -158,3 +167,100 @@
                  module_srcversion.stdout | default('') | trim
                  if module_srcversion.rc | default(1) == 0 and module_srcversion.stdout is defined and not (module_srcversion.skipped | default(false))
                  else 'unavailable' }}
+
+    - name: Verify the hotfix module when the running kernel matches
+      when: ansible_kernel in kernel_versions_effective
+      tags: [verify]
+      block:
+        - name: Check the hotfix source file on the controller
+          ansible.builtin.stat:
+            path: "{{ module_src_effective }}"
+            checksum_algorithm: sha256
+          delegate_to: localhost
+          become: false
+          register: verify_source_stat
+
+        - name: Fail when the hotfix source file is missing
+          ansible.builtin.assert:
+            that:
+              - verify_source_stat.stat.exists
+              - verify_source_stat.stat.isreg
+            fail_msg: "Cannot verify {{ module_name_effective }}: hotfix source file is missing on the controller: {{ module_src_effective }}"
+
+        - name: Check the installed hotfix module file
+          ansible.builtin.stat:
+            path: "{{ module_dest_effective }}"
+            checksum_algorithm: sha256
+          register: verify_installed_stat
+
+        - name: Check whether the module is currently loaded
+          ansible.builtin.stat:
+            path: "/sys/module/{{ module_name_effective | replace('-', '_') }}"
+          register: verify_module_sysfs
+
+        - name: Read the loaded module srcversion
+          ansible.builtin.command:
+            argv:
+              - cat
+              - "/sys/module/{{ module_name_effective | replace('-', '_') }}/srcversion"
+          register: verify_loaded_srcversion
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Read the installed hotfix module srcversion
+          ansible.builtin.command:
+            argv:
+              - modinfo
+              - -F
+              - srcversion
+              - "{{ module_dest_effective }}"
+          register: verify_installed_srcversion
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Determine the hotfix verification status
+          ansible.builtin.set_fact:
+            hotfix_file_matches_source: >-
+              {{ verify_installed_stat.stat.exists
+                 and verify_installed_stat.stat.isreg
+                 and verify_source_stat.stat.exists
+                 and verify_source_stat.stat.isreg
+                 and verify_installed_stat.stat.checksum == verify_source_stat.stat.checksum }}
+            hotfix_module_loaded: "{{ verify_module_sysfs.stat.exists }}"
+            hotfix_loaded_srcversion: >-
+              {{ verify_loaded_srcversion.stdout | default('') | trim
+                 if verify_loaded_srcversion.rc | default(1) == 0 else '' }}
+            hotfix_installed_srcversion: >-
+              {{ verify_installed_srcversion.stdout | default('') | trim
+                 if verify_installed_srcversion.rc | default(1) == 0 else '' }}
+
+        - name: Determine whether the hotfix is active
+          ansible.builtin.set_fact:
+            hotfix_active: >-
+              {{ hotfix_file_matches_source | bool
+                 and hotfix_module_loaded | bool
+                 and hotfix_loaded_srcversion | length > 0
+                 and hotfix_loaded_srcversion == hotfix_installed_srcversion }}
+
+        - name: Report the hotfix verification result
+          ansible.builtin.debug:
+            msg: >-
+              {{ inventory_hostname }}: {{ module_name_effective }} hotfix verification:
+              {% if hotfix_active | bool %}
+              ACTIVE - the loaded module matches the installed hotfix file (srcversion={{ hotfix_loaded_srcversion }}).
+              {% elif hotfix_file_matches_source | bool and not hotfix_module_loaded | bool %}
+              INSTALLED but the module is not loaded. Run modprobe {{ module_name_effective }} or reboot.
+              {% elif hotfix_file_matches_source | bool %}
+              INSTALLED but NOT ACTIVE. Loaded srcversion={{ hotfix_loaded_srcversion }}; hotfix srcversion={{ hotfix_installed_srcversion }}. A reboot is required to activate the hotfix.
+              {% else %}
+              NOT INSTALLED or does not match the source file. Expected {{ module_dest_effective }} to match {{ module_src_effective }}.
+              {% endif %}
+
+        - name: Fail when the hotfix is not active
+          ansible.builtin.fail:
+            msg: "{{ inventory_hostname }}: {{ module_name_effective }} hotfix is not active; see the verification report above."
+          when:
+            - not hotfix_active | bool
+            - verify_fail_when_inactive_effective | bool

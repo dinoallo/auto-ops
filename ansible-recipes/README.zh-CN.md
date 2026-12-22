@@ -367,7 +367,7 @@ ansible-playbook \
 
 ### apply-hotfix-kernel-module
 
-把本地构建的内核模块热修复安装到 `/lib/modules/<运行中内核>/updates/`，执行 `depmod`，重新加载模块并输出 `srcversion`。只有运行中内核与所选版本一致的主机才会被修改。
+把本地构建的内核模块热修复安装到 `/lib/modules/<运行中内核>/updates/`，执行 `depmod`，重新加载模块并输出 `srcversion`，还可以校验当前加载的模块是否就是热修复版本。只有运行中内核与所选版本一致的主机才会被修改。
 
 路径：`ansible-recipes/apply-hotfix-kernel-module/playbook.yml`
 
