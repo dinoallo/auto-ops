@@ -2,16 +2,22 @@
 
 英文版：`README.md`
 
-这个 recipe 会把本地构建好的内核模块热修复安装到运行指定内核版本的机器上，用来替代手工流程：
+这个 recipe 会把本地构建好的内核模块热修复安装到命中指定内核版本的机器上，用来替代手工流程：
 
-1. 把模块复制到 `/lib/modules/<运行中内核>/updates/<模块名>.ko`。
-2. 执行 `depmod -a <运行中内核>`。
+1. 把模块复制到 `/lib/modules/<内核版本>/updates/<模块名>.ko`。
+2. 执行 `depmod -a <内核版本>`。
 3. 用 `rmmod` 卸载模块（宽松模式下失败会忽略）。
 4. 用 `modprobe` 重新加载模块。
 5. 输出 `/sys/module/<模块名>/srcversion`。
 6. 校验当前加载的模块是否就是热修复版本。
 
-只有运行中内核（`ansible_kernel`，即 `uname -r`）与所选内核版本完全一致的主机才会被修改；运行其他内核的主机会被跳过。
+通过 `kernel_match` 选择要处理的内核：
+
+- `running`（默认）：只看运行中内核（`ansible_kernel`，即 `uname -r`）。
+- `installed`：`/lib/modules` 下所有命中指定版本的已安装内核都会被处理，包括当前没在运行的内核。
+- `any`：运行中内核 + 所有命中的已安装内核。
+
+没有命中的主机会被跳过。
 
 ## 源目录结构
 
@@ -26,13 +32,13 @@
 └── ...
 ```
 
-playbook 按下面的规则定位每台主机的源文件：
+playbook 按下面的规则为每个内核定位源文件：
 
 ```text
-{{ module_src_dir }}/{{ ansible_distribution_release }}-{{ ansible_kernel }}/{{ module_name }}.ko
+{{ module_src_dir }}/{{ ansible_distribution_release }}-{{ __KVER__ }}/{{ module_name }}.ko
 ```
 
-例如，一台运行 `5.15.0-217-generic` 的 jammy 主机会使用 `jammy-5.15.0-217-generic/tls.ko`。如果你的构建产物命名不同，可以覆盖 `module_src_subdir` 或 `module_src_filename`。
+`__KVER__` 会被替换成目标内核版本。例如，一台运行 `5.15.0-217-generic` 的 jammy 主机会使用 `jammy-5.15.0-217-generic/tls.ko`。如果你的构建产物命名不同，可以覆盖 `module_src_subdir` 或 `module_src_filename`；`module_src_subdir` 里也可以使用 `__KVER__`。
 
 ## 默认内核版本
 
@@ -55,12 +61,13 @@ playbook 按下面的规则定位每台主机的源文件：
 ## 可选变量
 
 - `target_hosts`: 目标主机组，默认 `all`
-- `kernel_version`: 要命中的单个运行中内核版本。不传 `kernel_version` 和 `kernel_versions` 时，使用上面的默认版本。
-- `kernel_versions`: 要命中的运行中内核版本，可以传列表，也可以传不含空格的逗号分隔字符串。不传 `kernel_version` 和 `kernel_versions` 时，使用上面的默认版本。
+- `kernel_match`: `running`（默认）、`installed` 或 `any`，含义见上面的选择规则
+- `kernel_version`: 要命中的单个内核版本。不传 `kernel_version` 和 `kernel_versions` 时，使用上面的默认版本。
+- `kernel_versions`: 要命中的内核版本，可以传列表，也可以传不含空格的逗号分隔字符串。不传 `kernel_version` 和 `kernel_versions` 时，使用上面的默认版本。
 - `module_name`: 不带 `.ko` 后缀的模块名，同时用于源文件名、目标文件名、`rmmod` 和 `modprobe`，默认 `tls`
-- `module_src_subdir`: 每个内核版本对应的源子目录名，默认 `{{ ansible_distribution_release }}-{{ ansible_kernel }}`
+- `module_src_subdir`: 每个内核版本对应的源子目录名，默认 `{{ ansible_distribution_release }}-{{ __KVER__ }}`；`__KVER__` 会被替换成目标内核版本
 - `module_src_filename`: 源子目录里的模块文件名，默认 `{{ module_name }}.ko`
-- `module_dest`: 目标主机上的安装路径，默认 `/lib/modules/{{ ansible_kernel }}/updates/{{ module_name }}.ko`
+- `module_dest`: 目标主机上的安装路径模板，默认 `/lib/modules/__KVER__/updates/{{ module_name }}.ko`；命中多个内核时必须包含 `__KVER__`
 - `strict_unload`: `rmmod` 失败时是否让主机失败并中止整个 play，默认 `false`
 - `verify_fail_when_inactive`: `verify` 步骤在热修复未生效时是否让主机失败，默认 `false`
 
@@ -96,6 +103,17 @@ ansible-playbook \
   -e module_name=my_module
 ```
 
+为所有已安装的内核预置热修复，包括当前没在运行的内核：
+
+```bash
+ansible-playbook \
+  -i inventory.ini \
+  ansible-recipes/apply-hotfix-kernel-module/playbook.yml \
+  -e module_src_dir=/root/cve_2026_145930/out/modules \
+  -e kernel_match=installed \
+  -e kernel_versions=6.8.0-1081-gcp,7.0.0-1022-gcp
+```
+
 卸载失败时直接失败并中止，而不是忽略：
 
 ```bash
@@ -109,15 +127,16 @@ ansible-playbook \
 
 ## 校验
 
-playbook 提供独立的 `verify` 步骤，用来确认当前系统是否真的在使用热修复模块。它会检查：
+playbook 提供独立的 `verify` 步骤，逐个检查命中的内核：
 
 1. 已安装的热修复文件存在，并且 SHA256 与控制机上的源文件一致。
-2. 模块当前已加载。
-3. 已加载模块的 `srcversion` 与已安装热修复文件的 `srcversion` 一致。
+2. 对运行中内核：模块当前已加载。
+3. 对运行中内核：已加载模块的 `srcversion` 与已安装热修复文件的 `srcversion` 一致。
 
-校验结果可能是：
+每个内核会输出一个状态：
 
-- `ACTIVE`：已加载模块与已安装的热修复文件一致。
+- `ACTIVE`：已加载模块与已安装的热修复文件一致（仅运行中内核）。
+- `STAGED for the next boot`：热修复已安装到某个已安装但未运行的内核，下次启动生效。
 - `INSTALLED but the module is not loaded`：热修复已安装但模块未加载，执行 `modprobe` 或重启。
 - `INSTALLED but NOT ACTIVE`：热修复文件已安装，但当前加载的模块 `srcversion` 不同；需要重启才能启用热修复。
 - `NOT INSTALLED`：热修复文件不存在，或与源文件不一致。
@@ -160,7 +179,8 @@ ansible-playbook \
 ## 行为说明
 
 - 不传 `kernel_version` 或 `kernel_versions` 时，使用上面列出的默认版本。
-- 只看运行中内核；已安装但当前未运行的内核不会被修改。
+- `kernel_match` 决定处理哪些内核：`running` 只动运行中内核，`installed` 会为所有命中的已安装内核预置（包括需要重启才会变成运行中的内核），`any` 两者都做。卸载和重新加载仍然只针对运行中内核。
+- 命中多个内核时 `module_dest` 必须包含 `__KVER__`，让每个内核有自己的目标路径。
 - 模块未加载时会跳过 `rmmod`。严格模式只会在“模块已加载但无法卸载”（例如被占用）时失败。
 - 宽松模式下 `rmmod` 失败只会打印提示并继续。旧模块仍然保持加载，`modprobe` 对已加载的模块不会重新加载，需要重启才能真正启用热修复。最后输出的 `srcversion` 是当前实际加载的版本。
 - `--check` 只校验本地源文件并展示将要发生的文件变更，不会执行 `depmod`、`rmmod` 或 `modprobe`。只读的校验命令（`cat`、`modinfo`）在 check mode 下会执行，因此 `--tags verify --check` 可以在不修改主机的情况下报告当前状态。
