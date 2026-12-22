@@ -1,5 +1,5 @@
 ---
-- name: Apply a hotfix kernel module to hosts running a selected kernel
+- name: Apply a hotfix kernel module to hosts with a selected kernel
   hosts: "{{ target_hosts | default('all') }}"
   become: true
   gather_facts: false
@@ -12,6 +12,7 @@
       - 6.8.0-1081-gcp
       - 5.15.0-1128-gcp
       - 7.0.0-1022-gcp
+    kernel_match_effective: "{{ kernel_match | default('running') | trim | lower }}"
     kernel_version_effective: "{{ kernel_version | default('') | trim }}"
     kernel_versions_effective: >-
       {{ (kernel_versions | default('') | string | split(',') | map('trim') | reject('equalto', '') | list)
@@ -23,175 +24,268 @@
                      else default_kernel_versions)) }}
     module_name_effective: "{{ module_name | default('tls') | trim }}"
     module_src_dir_effective: "{{ module_src_dir | default('') | trim }}"
-    module_src_subdir_effective: "{{ module_src_subdir | default(ansible_distribution_release ~ '-' ~ ansible_kernel) }}"
+    module_src_subdir_effective: "{{ module_src_subdir | default('') | trim }}"
     module_src_filename_effective: "{{ module_src_filename | default(module_name_effective ~ '.ko') }}"
-    module_src_effective: "{{ module_src_dir_effective }}/{{ module_src_subdir_effective }}/{{ module_src_filename_effective }}"
-    module_dest_effective: "{{ module_dest | default('/lib/modules/' ~ ansible_kernel ~ '/updates/' ~ module_name_effective ~ '.ko') }}"
+    # __KVER__ is replaced with the target kernel release for each kernel.
+    module_dest_effective: "{{ module_dest | default('/lib/modules/__KVER__/updates/' ~ module_name_effective ~ '.ko') }}"
     strict_unload_effective: "{{ strict_unload | default(false) | bool }}"
     verify_fail_when_inactive_effective: "{{ verify_fail_when_inactive | default(false) | bool }}"
+
+    installed_kernel_versions: "{{ installed_kernels_find.files | default([]) | map(attribute='path') | map('basename') | list }}"
+    running_kernel_targets: "{{ [ansible_kernel] if ansible_kernel in kernel_versions_effective else [] }}"
+    installed_kernel_targets: "{{ installed_kernel_versions | intersect(kernel_versions_effective) }}"
+    target_kernel_versions_effective: >-
+      {{ running_kernel_targets if kernel_match_effective == 'running'
+         else (installed_kernel_targets if kernel_match_effective == 'installed'
+               else (running_kernel_targets + (installed_kernel_targets | difference(running_kernel_targets)))) }}
 
   pre_tasks:
     - name: Gather facts
       ansible.builtin.setup:
       tags: [always]
 
+    - name: List installed kernel releases
+      ansible.builtin.find:
+        paths: /lib/modules
+        file_type: directory
+        recurse: false
+      register: installed_kernels_find
+      failed_when: false
+      check_mode: false
+      tags: [always]
+
     - name: Validate recipe variables
       ansible.builtin.assert:
         that:
+          - kernel_match_effective in ['running', 'installed', 'any']
           - kernel_versions_effective | length > 0
           - module_name_effective is string and module_name_effective | length > 0
           - module_src_dir_effective is string and module_src_dir_effective.startswith('/')
+          - module_src_filename_effective is string and module_src_filename_effective | length > 0
           - module_dest_effective is string and module_dest_effective | length > 0
+          - module_dest is not defined or '__KVER__' in module_dest_effective or target_kernel_versions_effective | length <= 1
         fail_msg: >-
           Pass module_src_dir as an absolute local directory, for example
           -e module_src_dir=/root/cve_2026_145930/out/modules.
           If you set kernel_version or kernel_versions, select at least one release;
           otherwise the script's default kernel releases are used.
+          kernel_match must be running, installed, or any. When more than one kernel
+          matches, module_dest must contain the __KVER__ placeholder.
       tags: [always]
 
     - name: Report hosts excluded by the kernel version filter
       ansible.builtin.debug:
         msg: >-
-          Skipping {{ inventory_hostname }}: running kernel {{ ansible_kernel }}
-          is not in [{{ kernel_versions_effective | join(', ') }}].
-      when: ansible_kernel not in kernel_versions_effective
+          Skipping {{ inventory_hostname }} (kernel_match={{ kernel_match_effective }}):
+          {%- if kernel_match_effective == 'running' %}
+           running kernel {{ ansible_kernel }} is not in [{{ kernel_versions_effective | join(', ') }}].
+          {%- else %}
+           none of [{{ kernel_versions_effective | join(', ') }}] is
+           {%- if kernel_match_effective == 'installed' %} installed under /lib/modules{% else %} running or installed{% endif %}
+           (running={{ ansible_kernel }}; installed=[{{ installed_kernel_versions | join(', ') }}]).
+          {%- endif %}
+      when: target_kernel_versions_effective | length == 0
       tags: [always]
 
   tasks:
-    - name: Apply the hotfix module when the running kernel matches
-      when: ansible_kernel in kernel_versions_effective
+    - name: Build the per-kernel hotfix plan
+      ansible.builtin.set_fact:
+        hotfix_plan: >-
+          {{ hotfix_plan | default([]) + [{
+               'kver': item,
+               'src': module_src_dir_effective ~ '/'
+                      ~ (module_src_subdir_effective | replace('__KVER__', item)
+                         if module_src_subdir_effective | length > 0
+                         else ansible_distribution_release ~ '-' ~ item)
+                      ~ '/' ~ module_src_filename_effective,
+               'dest': module_dest_effective | replace('__KVER__', item)
+             }] }}
+      loop: "{{ target_kernel_versions_effective }}"
+      loop_control:
+        label: "{{ item }}"
+      tags: [always]
+
+    - name: Apply the hotfix module when a target kernel is selected
+      when: target_kernel_versions_effective | length > 0
       tags: [install]
       block:
-        - name: Report the matched kernel and source file
+        - name: Report the per-kernel hotfix plan
           ansible.builtin.debug:
             msg: >-
-              Applying {{ module_name_effective }} hotfix on {{ inventory_hostname }}:
-              kernel={{ ansible_kernel }},
-              source={{ module_src_effective }},
-              destination={{ module_dest_effective }}.
+              {%- set parts = [] -%}
+              {%- for entry in hotfix_plan -%}
+              {%- set _ = parts.append(inventory_hostname ~ ': ' ~ module_name_effective ~ ' for ' ~ entry.kver ~ ': ' ~ entry.src ~ ' -> ' ~ entry.dest) -%}
+              {%- endfor -%}
+              {{- parts | join('; ') -}}
 
-        - name: Check the module file on the controller
+        - name: Check the module files on the controller
           ansible.builtin.stat:
-            path: "{{ module_src_effective }}"
+            path: "{{ item.src }}"
+          loop: "{{ hotfix_plan }}"
+          loop_control:
+            label: "{{ item.kver }}"
           delegate_to: localhost
           become: false
-          register: module_src_stat
+          register: module_src_stats
 
-        - name: Fail when the module file is missing
+        - name: Fail when a module file is missing
           ansible.builtin.assert:
             that:
-              - module_src_stat.stat.exists
-              - module_src_stat.stat.isreg
+              - item.stat.exists
+              - item.stat.isreg
             fail_msg: >-
               Module file does not exist or is not a regular file on the controller:
-              {{ module_src_effective }}.
-              Expected layout: {{ module_src_dir_effective }}/{{ ansible_distribution_release }}-{{ ansible_kernel }}/{{ module_name_effective }}.ko.
+              {{ item.item.src }} (kernel {{ item.item.kver }}).
+              Expected layout: {{ module_src_dir_effective }}/{{ ansible_distribution_release }}-{{ item.item.kver }}/{{ module_name_effective }}.ko.
               Override module_src_subdir or module_src_filename if your build output differs.
+          loop: "{{ module_src_stats.results }}"
+          loop_control:
+            label: "{{ item.item.kver }}"
 
-        - name: Ensure the kernel updates directory exists
+        - name: Ensure the kernel updates directories exist
           ansible.builtin.file:
-            path: "{{ module_dest_effective | dirname }}"
+            path: "{{ item.dest | dirname }}"
             state: directory
             owner: root
             group: root
             mode: "0755"
+          loop: "{{ hotfix_plan }}"
+          loop_control:
+            label: "{{ item.kver }}"
 
-        - name: Install the hotfix module
+        - name: Install the hotfix modules
           ansible.builtin.copy:
-            src: "{{ module_src_effective }}"
-            dest: "{{ module_dest_effective }}"
+            src: "{{ item.src }}"
+            dest: "{{ item.dest }}"
             owner: root
             group: root
             mode: "0644"
+          loop: "{{ hotfix_plan }}"
+          loop_control:
+            label: "{{ item.kver }}"
 
-        - name: Run depmod for the running kernel
+        - name: Run depmod for each target kernel
           ansible.builtin.command:
             argv:
               - depmod
               - -a
-              - "{{ ansible_kernel }}"
+              - "{{ item.kver }}"
+          loop: "{{ hotfix_plan }}"
+          loop_control:
+            label: "{{ item.kver }}"
           changed_when: true
 
-        - name: Check whether the module is currently loaded
-          ansible.builtin.stat:
-            path: "/sys/module/{{ module_name_effective | replace('-', '_') }}"
-          register: module_sysfs
-
-        - name: Unload the module when it is loaded
-          ansible.builtin.command:
-            argv:
-              - rmmod
-              - "{{ module_name_effective }}"
-          register: module_unload
-          when: module_sysfs.stat.exists
-          failed_when: strict_unload_effective | bool and module_unload.rc != 0
-          changed_when: module_unload.rc | default(1) == 0
-
-        - name: Report an ignored unload failure
-          ansible.builtin.debug:
-            msg: >-
-              rmmod {{ module_name_effective }} failed on {{ inventory_hostname }}
-              (rc={{ module_unload.rc | default('unknown') }}{% if module_unload.stderr | default('') | trim | length > 0 %}, stderr={{ module_unload.stderr | trim }}{% endif %}).
-              The module is probably in use, so the old module stays loaded and a
-              reboot is required to activate the hotfix. Continuing in loose mode.
-          when:
-            - module_sysfs.stat.exists
-            - module_unload.rc | default(0) != 0
-            - not strict_unload_effective | bool
-
-        - name: Determine whether the module can be loaded fresh
+        - name: Determine whether the running kernel is being hotfixed
           ansible.builtin.set_fact:
-            module_can_load: "{{ not module_sysfs.stat.exists or module_unload.rc | default(1) == 0 }}"
+            running_kernel_targeted: "{{ hotfix_plan | selectattr('kver', 'equalto', ansible_kernel) | list | length > 0 }}"
 
-        - name: Load the module
+        - name: Reload the module when the running kernel is being hotfixed
+          when: running_kernel_targeted | bool
+          block:
+            - name: Check whether the module is currently loaded
+              ansible.builtin.stat:
+                path: "/sys/module/{{ module_name_effective | replace('-', '_') }}"
+              register: module_sysfs
+
+            - name: Unload the module when it is loaded
+              ansible.builtin.command:
+                argv:
+                  - rmmod
+                  - "{{ module_name_effective }}"
+              register: module_unload
+              when: module_sysfs.stat.exists
+              failed_when: strict_unload_effective | bool and module_unload.rc != 0
+              changed_when: module_unload.rc | default(1) == 0
+
+            - name: Report an ignored unload failure
+              ansible.builtin.debug:
+                msg: >-
+                  rmmod {{ module_name_effective }} failed on {{ inventory_hostname }}
+                  (rc={{ module_unload.rc | default('unknown') }}{% if module_unload.stderr | default('') | trim | length > 0 %}, stderr={{ module_unload.stderr | trim }}{% endif %}).
+                  The module is probably in use, so the old module stays loaded and a
+                  reboot is required to activate the hotfix. Continuing in loose mode.
+              when:
+                - module_sysfs.stat.exists
+                - module_unload.rc | default(0) != 0
+                - not strict_unload_effective | bool
+
+            - name: Determine whether the module can be loaded fresh
+              ansible.builtin.set_fact:
+                module_can_load: "{{ not module_sysfs.stat.exists or module_unload.rc | default(1) == 0 }}"
+
+            - name: Load the module
+              ansible.builtin.command:
+                argv:
+                  - modprobe
+                  - "{{ module_name_effective }}"
+              changed_when: module_can_load | bool
+
+            - name: Read the loaded module srcversion
+              ansible.builtin.command:
+                argv:
+                  - cat
+                  - "/sys/module/{{ module_name_effective | replace('-', '_') }}/srcversion"
+              register: module_srcversion
+              changed_when: false
+              failed_when: false
+              check_mode: false
+
+            - name: Report the loaded module srcversion
+              ansible.builtin.debug:
+                msg: >-
+                  {{ inventory_hostname }}: {{ module_name_effective }} srcversion={{
+                     module_srcversion.stdout | default('') | trim
+                     if module_srcversion.rc | default(1) == 0 and module_srcversion.stdout is defined and not (module_srcversion.skipped | default(false))
+                     else 'unavailable' }}
+
+    - name: Verify the hotfix module when a target kernel is selected
+      when: target_kernel_versions_effective | length > 0
+      tags: [verify]
+      block:
+        - name: Check the hotfix source files on the controller
+          ansible.builtin.stat:
+            path: "{{ item.src }}"
+            checksum_algorithm: sha256
+          loop: "{{ hotfix_plan }}"
+          loop_control:
+            label: "{{ item.kver }}"
+          delegate_to: localhost
+          become: false
+          register: verify_source_stats
+
+        - name: Fail when a hotfix source file is missing
+          ansible.builtin.assert:
+            that:
+              - item.stat.exists
+              - item.stat.isreg
+            fail_msg: "Cannot verify {{ module_name_effective }}: hotfix source file is missing on the controller: {{ item.item.src }}"
+          loop: "{{ verify_source_stats.results }}"
+          loop_control:
+            label: "{{ item.item.kver }}"
+
+        - name: Check the installed hotfix module files
+          ansible.builtin.stat:
+            path: "{{ item.dest }}"
+            checksum_algorithm: sha256
+          loop: "{{ hotfix_plan }}"
+          loop_control:
+            label: "{{ item.kver }}"
+          register: verify_installed_stats
+
+        - name: Read the installed hotfix module srcversion for each kernel
           ansible.builtin.command:
             argv:
-              - modprobe
-              - "{{ module_name_effective }}"
-          changed_when: module_can_load | bool
-
-        - name: Read the loaded module srcversion
-          ansible.builtin.command:
-            argv:
-              - cat
-              - "/sys/module/{{ module_name_effective | replace('-', '_') }}/srcversion"
-          register: module_srcversion
+              - modinfo
+              - -F
+              - srcversion
+              - "{{ item.dest }}"
+          loop: "{{ hotfix_plan }}"
+          loop_control:
+            label: "{{ item.kver }}"
+          register: verify_installed_srcversions
           changed_when: false
           failed_when: false
           check_mode: false
-
-        - name: Report the loaded module srcversion
-          ansible.builtin.debug:
-            msg: >-
-              {{ inventory_hostname }}: {{ module_name_effective }} srcversion={{
-                 module_srcversion.stdout | default('') | trim
-                 if module_srcversion.rc | default(1) == 0 and module_srcversion.stdout is defined and not (module_srcversion.skipped | default(false))
-                 else 'unavailable' }}
-
-    - name: Verify the hotfix module when the running kernel matches
-      when: ansible_kernel in kernel_versions_effective
-      tags: [verify]
-      block:
-        - name: Check the hotfix source file on the controller
-          ansible.builtin.stat:
-            path: "{{ module_src_effective }}"
-            checksum_algorithm: sha256
-          delegate_to: localhost
-          become: false
-          register: verify_source_stat
-
-        - name: Fail when the hotfix source file is missing
-          ansible.builtin.assert:
-            that:
-              - verify_source_stat.stat.exists
-              - verify_source_stat.stat.isreg
-            fail_msg: "Cannot verify {{ module_name_effective }}: hotfix source file is missing on the controller: {{ module_src_effective }}"
-
-        - name: Check the installed hotfix module file
-          ansible.builtin.stat:
-            path: "{{ module_dest_effective }}"
-            checksum_algorithm: sha256
-          register: verify_installed_stat
 
         - name: Check whether the module is currently loaded
           ansible.builtin.stat:
@@ -208,59 +302,72 @@
           failed_when: false
           check_mode: false
 
-        - name: Read the installed hotfix module srcversion
-          ansible.builtin.command:
-            argv:
-              - modinfo
-              - -F
-              - srcversion
-              - "{{ module_dest_effective }}"
-          register: verify_installed_srcversion
-          changed_when: false
-          failed_when: false
-          check_mode: false
-
         - name: Determine the hotfix verification status
           ansible.builtin.set_fact:
-            hotfix_file_matches_source: >-
-              {{ verify_installed_stat.stat.exists
-                 and verify_installed_stat.stat.isreg
-                 and verify_source_stat.stat.exists
-                 and verify_source_stat.stat.isreg
-                 and verify_installed_stat.stat.checksum == verify_source_stat.stat.checksum }}
-            hotfix_module_loaded: "{{ verify_module_sysfs.stat.exists }}"
+            hotfix_running_targeted: "{{ hotfix_plan | selectattr('kver', 'equalto', ansible_kernel) | list | length > 0 }}"
             hotfix_loaded_srcversion: >-
               {{ verify_loaded_srcversion.stdout | default('') | trim
                  if verify_loaded_srcversion.rc | default(1) == 0 else '' }}
             hotfix_installed_srcversion: >-
-              {{ verify_installed_srcversion.stdout | default('') | trim
-                 if verify_installed_srcversion.rc | default(1) == 0 else '' }}
+              {{ ((verify_installed_srcversions.results | selectattr('item.kver', 'equalto', ansible_kernel) | first).stdout | default('') | trim)
+                 if (verify_installed_srcversions.results | selectattr('item.kver', 'equalto', ansible_kernel) | list | length > 0)
+                 else '' }}
+            hotfix_all_files_match: >-
+              {%- set ns = namespace(ok=true) -%}
+              {%- for result in verify_installed_stats.results -%}
+              {%- set i = loop.index0 -%}
+              {%- set src = verify_source_stats.results[i].stat -%}
+              {%- set dst = result.stat -%}
+              {%- if not (dst.exists and dst.isreg and src.exists and src.isreg and dst.checksum == src.checksum) -%}
+              {%- set ns.ok = false -%}
+              {%- endif -%}
+              {%- endfor -%}
+              {{ ns.ok }}
 
         - name: Determine whether the hotfix is active
           ansible.builtin.set_fact:
             hotfix_active: >-
-              {{ hotfix_file_matches_source | bool
-                 and hotfix_module_loaded | bool
+              {{ hotfix_all_files_match | bool
+                 and hotfix_running_targeted | bool
+                 and verify_module_sysfs.stat.exists
                  and hotfix_loaded_srcversion | length > 0
                  and hotfix_loaded_srcversion == hotfix_installed_srcversion }}
+
+        - name: Determine whether the verification passed
+          ansible.builtin.set_fact:
+            hotfix_verify_ok: >-
+              {{ hotfix_all_files_match | bool
+                 and (not hotfix_running_targeted | bool or hotfix_active | bool) }}
 
         - name: Report the hotfix verification result
           ansible.builtin.debug:
             msg: >-
-              {{ inventory_hostname }}: {{ module_name_effective }} hotfix verification:
-              {% if hotfix_active | bool %}
-              ACTIVE - the loaded module matches the installed hotfix file (srcversion={{ hotfix_loaded_srcversion }}).
-              {% elif hotfix_file_matches_source | bool and not hotfix_module_loaded | bool %}
-              INSTALLED but the module is not loaded. Run modprobe {{ module_name_effective }} or reboot.
-              {% elif hotfix_file_matches_source | bool %}
-              INSTALLED but NOT ACTIVE. Loaded srcversion={{ hotfix_loaded_srcversion }}; hotfix srcversion={{ hotfix_installed_srcversion }}. A reboot is required to activate the hotfix.
-              {% else %}
-              NOT INSTALLED or does not match the source file. Expected {{ module_dest_effective }} to match {{ module_src_effective }}.
-              {% endif %}
+              {{ inventory_hostname }}: {{ item.kver }}: {{ module_name_effective }} hotfix verification:
+              {%- set i = entry_index %}
+              {%- set src = verify_source_stats.results[i].stat %}
+              {%- set dst = verify_installed_stats.results[i].stat %}
+              {%- set file_ok = dst.exists and dst.isreg and src.exists and src.isreg and dst.checksum == src.checksum %}
+              {%- set modinfo_result = verify_installed_srcversions.results[i] %}
+              {%- set installed_srcversion = (modinfo_result.stdout | default('') | trim) if modinfo_result.rc | default(1) == 0 else '' %}
+              {%- if not file_ok %}
+               NOT INSTALLED or does not match the source file. Expected {{ item.dest }} to match {{ item.src }}.
+              {%- elif item.kver != ansible_kernel %}
+               STAGED for the next boot (not the running kernel; srcversion={{ installed_srcversion }}).
+              {%- elif not verify_module_sysfs.stat.exists %}
+               INSTALLED but the module is not loaded. Run modprobe {{ module_name_effective }} or reboot.
+              {%- elif hotfix_loaded_srcversion | length == 0 or hotfix_loaded_srcversion != installed_srcversion %}
+               INSTALLED but NOT ACTIVE. Loaded srcversion={{ hotfix_loaded_srcversion }}; hotfix srcversion={{ installed_srcversion }}. A reboot is required to activate the hotfix.
+              {%- else %}
+               ACTIVE - the loaded module matches the installed hotfix file (srcversion={{ installed_srcversion }}).
+              {%- endif %}
+          loop: "{{ hotfix_plan }}"
+          loop_control:
+            label: "{{ item.kver }}"
+            index_var: entry_index
 
         - name: Fail when the hotfix is not active
           ansible.builtin.fail:
             msg: "{{ inventory_hostname }}: {{ module_name_effective }} hotfix is not active; see the verification report above."
           when:
-            - not hotfix_active | bool
             - verify_fail_when_inactive_effective | bool
+            - not hotfix_verify_ok | bool
