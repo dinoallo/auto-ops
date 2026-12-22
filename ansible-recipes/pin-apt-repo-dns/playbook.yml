@@ -1,0 +1,241 @@
+---
+- name: Collect apt repository hostnames from target hosts
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+  vars:
+    apt_repo_sources_list_effective: "{{ apt_repo_sources_list | default('/etc/apt/sources.list') }}"
+    apt_repo_sources_dir_effective: "{{ apt_repo_sources_dir | default('/etc/apt/sources.list.d') }}"
+
+  pre_tasks:
+    - name: Ensure the recipe targets at least one host
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all | length > 0
+        fail_msg: >-
+          This recipe requires at least one target host. Set target_hosts to a
+          non-empty inventory group or pattern.
+      run_once: true
+
+    - name: Ensure the target host uses apt
+      ansible.builtin.assert:
+        that:
+          - ansible_pkg_mgr | default('') == 'apt'
+        fail_msg: >-
+          {{ inventory_hostname }} does not use apt
+          (pkg_mgr={{ ansible_pkg_mgr | default('unknown') }}).
+          This recipe only supports apt-based hosts.
+
+  tasks:
+    - name: Read apt repository URIs from the target
+      ansible.builtin.shell: |
+        set -eu
+        for file in "{{ apt_repo_sources_list_effective }}" "{{ apt_repo_sources_dir_effective }}"/*.list; do
+          [ -f "$file" ] || continue
+          grep -vE '^[[:space:]]*(#|$)' "$file" \
+            | sed -E 's/\[[^]]*\]/ /g' \
+            | awk '{print $2}'
+        done
+        for file in "{{ apt_repo_sources_dir_effective }}"/*.sources; do
+          [ -f "$file" ] || continue
+          awk '
+            {
+              line = $0
+              low = tolower(line)
+              if (low ~ /^[[:space:]]*uris:/) {
+                sub(/^[[:space:]]*[Uu][Rr][Ii][Ss]:[[:space:]]*/, "", line)
+                print line
+                cont = 1
+                next
+              }
+              if (cont && line ~ /^[[:space:]]+/) {
+                print line
+                next
+              }
+              cont = 0
+            }
+          ' "$file"
+        done
+      register: apt_repo_uri_raw
+      changed_when: false
+      check_mode: false
+
+    - name: Normalize the repository hostnames
+      ansible.builtin.set_fact:
+        apt_repo_hostnames: >-
+          {{ apt_repo_uri_raw.stdout_lines
+             | map('split')
+             | flatten
+             | map('trim')
+             | select('match', '^[A-Za-z][A-Za-z0-9+.-]*://')
+             | map('regex_replace', '^[A-Za-z][A-Za-z0-9+.-]*://', '')
+             | map('regex_replace', '^([^/@]*@)?', '')
+             | map('regex_replace', '[/:?].*$', '')
+             | map('regex_replace', '\.$', '')
+             | map('lower')
+             | map('trim')
+             | select('match', '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$')
+             | reject('match', '^([0-9]{1,3}\.){3}[0-9]{1,3}$')
+             | reject('match', '^localhost$')
+             | unique
+             | sort
+             | list }}
+
+
+- name: Resolve apt repository hostnames on the control node
+  hosts: localhost
+  gather_facts: false
+
+  tasks:
+    - name: Combine the repository hostnames from every target
+      ansible.builtin.set_fact:
+        apt_repo_hostnames: >-
+          {%- set hostnames = [] -%}
+          {%- for host in hostvars | sort -%}
+          {%- set host_facts = hostvars[host] -%}
+          {%- if host_facts.get('apt_repo_hostnames') -%}
+          {%- set _ = hostnames.extend(host_facts['apt_repo_hostnames']) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ hostnames | unique | sort }}
+
+    - name: Report the repository hostnames found on the targets
+      ansible.builtin.debug:
+        msg: "Repository hostnames found on the targets: {{ apt_repo_hostnames | default([]) }}"
+
+    - name: Report when there is nothing to pin
+      ansible.builtin.debug:
+        msg: >-
+          No apt repository hostnames were found on the targets, so the hosts
+          file is left unchanged.
+      when: apt_repo_hostnames | length == 0
+
+    - name: Resolve the repository hostnames
+      ansible.builtin.command:
+        argv: "{{ ['python3', playbook_dir ~ '/resolve_hostnames.py'] + apt_repo_hostnames }}"
+      register: apt_repo_dns_resolution
+      changed_when: false
+      check_mode: false
+      when: apt_repo_hostnames | length > 0
+
+    - name: Store the resolved repository mapping
+      ansible.builtin.set_fact:
+        apt_repo_dns_mappings: "{{ apt_repo_dns_resolution.stdout | from_json }}"
+      when: apt_repo_hostnames | length > 0
+
+    - name: Show the resolved repository mapping
+      ansible.builtin.debug:
+        msg: >-
+          {{ ['Resolved apt repository hostname mapping (control node resolver):']
+             + (apt_repo_dns_mappings.items() | map('join', ' -> ') | list) }}
+      when: apt_repo_hostnames | length > 0
+
+
+- name: Pin apt repository hostnames in /etc/hosts on target hosts
+  hosts: "{{ target_hosts | default('all') }}"
+  become: true
+  gather_facts: false
+  vars:
+    apt_repo_hosts_path_effective: "{{ apt_repo_hosts_path | default('/etc/hosts') }}"
+    apt_repo_hosts_marker_effective: "{{ apt_repo_hosts_marker | default('# {mark} ANSIBLE MANAGED: apt repo dns') }}"
+    apt_repo_hosts_backup_effective: "{{ apt_repo_hosts_backup | default(true) | bool }}"
+    apt_repo_hosts_takeover_effective: "{{ apt_repo_hosts_takeover | default(false) | bool }}"
+    apt_repo_hosts_verify_effective: "{{ apt_repo_hosts_verify | default(true) | bool }}"
+    apt_repo_dns_mappings: "{{ hostvars['localhost'].get('apt_repo_dns_mappings', {}) }}"
+
+  tasks:
+    - name: Report when there is nothing to pin
+      ansible.builtin.debug:
+        msg: >-
+          No apt repository hostnames were resolved, so
+          {{ apt_repo_hosts_path_effective }} is left unchanged.
+      when: apt_repo_dns_mappings | length == 0
+
+    - name: Read the hosts file
+      ansible.builtin.slurp:
+        src: "{{ apt_repo_hosts_path_effective }}"
+      register: apt_repo_hosts_source
+      check_mode: false
+      when: apt_repo_dns_mappings | length > 0
+
+    - name: Find unmanaged entries for the repository hostnames
+      ansible.builtin.set_fact:
+        apt_repo_hosts_conflicts: >-
+          {%- set lines = (apt_repo_hosts_source.content | b64decode).splitlines() -%}
+          {%- set marker_begin = apt_repo_hosts_marker_effective.replace('{mark}', 'BEGIN') -%}
+          {%- set marker_end = apt_repo_hosts_marker_effective.replace('{mark}', 'END') -%}
+          {%- set state = namespace(in_block=false, conflicts=[]) -%}
+          {%- for line in lines -%}
+          {%- if line.strip() == marker_begin -%}
+          {%- set state.in_block = true -%}
+          {%- elif line.strip() == marker_end -%}
+          {%- set state.in_block = false -%}
+          {%- elif not state.in_block -%}
+          {%- set tokens = line.split() | map('lower') | list -%}
+          {%- if tokens and not tokens[0].startswith('#') -%}
+          {%- for hostname, ip in apt_repo_dns_mappings.items() -%}
+          {%- if hostname in tokens and tokens != [ip | lower, hostname] -%}
+          {%- set _ = state.conflicts.append(line) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- endif -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ state.conflicts | unique | list }}
+      when: apt_repo_dns_mappings | length > 0
+
+    - name: Fail when conflicting hosts entries exist
+      ansible.builtin.assert:
+        that:
+          - apt_repo_hosts_conflicts | length == 0
+        fail_msg: >-
+          {{ apt_repo_hosts_path_effective }} already contains entries for repository
+          hostnames outside the Ansible-managed block:
+          {{ apt_repo_hosts_conflicts | unique | list }}
+          Remove them manually or set apt_repo_hosts_takeover=true to replace
+          them automatically.
+      when:
+        - apt_repo_dns_mappings | length > 0
+        - not apt_repo_hosts_takeover_effective
+
+    - name: Remove conflicting hosts entries
+      ansible.builtin.lineinfile:
+        path: "{{ apt_repo_hosts_path_effective }}"
+        state: absent
+        regexp: "^{{ item | regex_escape }}$"
+      loop: "{{ apt_repo_hosts_conflicts | default([]) | unique }}"
+      when:
+        - apt_repo_dns_mappings | length > 0
+        - apt_repo_hosts_takeover_effective
+
+    - name: Pin the repository hostnames in the hosts file
+      ansible.builtin.blockinfile:
+        path: "{{ apt_repo_hosts_path_effective }}"
+        marker: "{{ apt_repo_hosts_marker_effective }}"
+        block: |-
+          {% for hostname, ip in apt_repo_dns_mappings.items() -%}
+          {{ ip }} {{ hostname }}
+          {% endfor -%}
+        backup: "{{ apt_repo_hosts_backup_effective }}"
+      when: apt_repo_dns_mappings | length > 0
+
+    - name: Verify the pinned repository hostnames
+      ansible.builtin.shell: |
+        set -u
+        expected="{{ item.value }}"
+        actual="$(getent ahosts "{{ item.key }}" 2>/dev/null | awk '{print $1; exit}')"
+        if [ -z "$actual" ]; then
+          echo "{{ item.key }} did not resolve to any address" >&2
+          exit 1
+        fi
+        if [ "$actual" != "$expected" ]; then
+          echo "{{ item.key }} resolves to ${actual} instead of ${expected}" >&2
+          exit 1
+        fi
+      loop: "{{ apt_repo_dns_mappings | dict2items }}"
+      changed_when: false
+      check_mode: false
+      when:
+        - apt_repo_dns_mappings | length > 0
+        - apt_repo_hosts_verify_effective
+        - not ansible_check_mode

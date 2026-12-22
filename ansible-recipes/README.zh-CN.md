@@ -452,3 +452,11 @@ ansible-playbook \
 路径：`ansible-recipes/rotate-config-key-values/playbook.yml`
 
 更详细的说明见 `ansible-recipes/rotate-config-key-values/README.zh-CN.md`。
+
+### pin-apt-repo-dns
+
+在控制节点上解析所有目标用到的 apt 软件源域名，并把每个域名选定的 IP 固定写入各目标的 `/etc/hosts`。
+
+路径：`ansible-recipes/pin-apt-repo-dns/playbook.yml`
+
+更详细的说明见 `ansible-recipes/pin-apt-repo-dns/README.zh-CN.md`。

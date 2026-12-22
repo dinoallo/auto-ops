@@ -452,3 +452,11 @@ Replaces selected scalar values in TOML, YAML, or JSON configuration files, incl
 Path: `ansible-recipes/rotate-config-key-values/playbook.yml`
 
 For recipe-specific details, see `ansible-recipes/rotate-config-key-values/README.md`.
+
+### pin-apt-repo-dns
+
+Resolves the apt repository hostnames used by every target on the control node and pins the selected address for each hostname in `/etc/hosts`.
+
+Path: `ansible-recipes/pin-apt-repo-dns/playbook.yml`
+
+For recipe-specific details, see `ansible-recipes/pin-apt-repo-dns/README.md`.
