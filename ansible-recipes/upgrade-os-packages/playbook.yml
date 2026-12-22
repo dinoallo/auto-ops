@@ -6,7 +6,6 @@
   serial: "{{ upgrade_batch_size_effective | int }}"
   vars:
     upgrade_mode_effective: "{{ upgrade_mode | default('yes') }}"
-    apt_cache_valid_time_effective: "{{ apt_cache_valid_time | default(3600) }}"
     apt_lock_timeout_effective: "{{ apt_lock_timeout | default(300) }}"
     autoremove_packages_effective: "{{ autoremove_packages | default(false) }}"
     autoclean_packages_effective: "{{ autoclean_packages | default(false) }}"
@@ -30,7 +29,6 @@
       ansible.builtin.assert:
         that:
           - upgrade_mode_effective in ['yes', 'dist']
-          - apt_cache_valid_time_effective | int >= 0
           - apt_lock_timeout_effective | int > 0
           - reboot_timeout_effective | int > 0
           - upgrade_batch_size_effective | int >= 1
@@ -40,8 +38,8 @@
           - upgrade_kernel_metapackage_effective | length > 0
         fail_msg: >-
           Supported upgrade_mode values are yes and dist.
-          apt_cache_valid_time must be >= 0, upgrade_batch_size must be >= 1,
-          and timeout values must be > 0. upgrade_kernel_metapackage must not be empty.
+          upgrade_batch_size must be >= 1, and timeout values must be > 0.
+          upgrade_kernel_metapackage must not be empty.
           upgrade_poll_timeout divided by upgrade_poll_interval must not exceed
           200 polls because Ansible limits recursive task includes.
           Increase upgrade_poll_interval to follow longer upgrades.
@@ -59,11 +57,36 @@
           pkg_mgr={{ ansible_pkg_mgr | default('unknown') }}.
 
   tasks:
+    # apt-get update is used instead of the apt module's update_cache because
+    # python-apt treats warning-only repository fetch failures as fatal
+    # (ansible/ansible#87921).
     - name: Refresh the apt package index
-      ansible.builtin.apt:
-        update_cache: true
-        cache_valid_time: "{{ apt_cache_valid_time_effective | int }}"
-        lock_timeout: "{{ apt_lock_timeout_effective | int }}"
+      ansible.builtin.command:
+        argv:
+          - apt-get
+          - update
+      environment:
+        LC_ALL: C
+      register: apt_cache_refresh
+      # Retry only while apt reports a held lock; other failures stop immediately.
+      until: >-
+        apt_cache_refresh.rc | default(1) == 0
+        or 'Could not get lock' not in ((apt_cache_refresh.stdout | default(''))
+                                        + (apt_cache_refresh.stderr | default('')))
+      retries: "{{ (apt_lock_timeout_effective | int // 5) + 1 }}"
+      delay: 5
+      changed_when: false
+
+    - name: Show apt index refresh warnings
+      ansible.builtin.debug:
+        msg: >-
+          {{ (apt_cache_refresh.stdout_lines | default([])
+              + apt_cache_refresh.stderr_lines | default([]))
+             | select('match', '^(W|E|Err):') | list }}
+      when: >-
+        (apt_cache_refresh.stdout_lines | default([])
+         + apt_cache_refresh.stderr_lines | default([]))
+        | select('match', '^(W|E|Err):') | list | length > 0
 
     - name: Gather the installed package list
       ansible.builtin.package_facts:
