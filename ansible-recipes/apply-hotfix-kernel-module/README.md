@@ -9,6 +9,7 @@ This recipe installs a locally built kernel module hotfix on hosts that run a se
 3. Unload the module with `rmmod` (failure is ignored in loose mode).
 4. Load it again with `modprobe`.
 5. Print `/sys/module/<module>/srcversion`.
+6. Verify whether the loaded module is actually the hotfix version.
 
 Only hosts whose running kernel (`ansible_kernel`, i.e. `uname -r`) exactly matches a requested kernel release are changed. Hosts running another kernel are skipped.
 
@@ -61,6 +62,7 @@ When neither `kernel_version` nor `kernel_versions` is set, the playbook targets
 - `module_src_filename`: module file name inside the per-kernel source directory, defaults to `{{ module_name }}.ko`
 - `module_dest`: destination path on the target host, defaults to `/lib/modules/{{ ansible_kernel }}/updates/{{ module_name }}.ko`
 - `strict_unload`: whether a failed `rmmod` fails the host and aborts the play, defaults to `false`
+- `verify_fail_when_inactive`: whether the `verify` step fails the host when the hotfix is installed but not active, defaults to `false`
 
 ## Usage
 
@@ -105,13 +107,63 @@ ansible-playbook \
   -e strict_unload=true
 ```
 
+## Verification
+
+The playbook has a separate `verify` step that checks whether the running system is actually using the hotfix module:
+
+1. The installed hotfix file exists and its SHA256 matches the source file on the control node.
+2. The module is currently loaded.
+3. The loaded module's `srcversion` matches the `srcversion` of the installed hotfix file.
+
+The step reports one of:
+
+- `ACTIVE`: the loaded module matches the installed hotfix file.
+- `INSTALLED but the module is not loaded`: run `modprobe` or reboot.
+- `INSTALLED but NOT ACTIVE`: the hotfix file is installed, but the loaded module still has a different `srcversion`; a reboot is required to activate the hotfix.
+- `NOT INSTALLED`: the hotfix file is missing or does not match the source file.
+
+By default the verification only reports. Set `verify_fail_when_inactive=true` to fail the host when the hotfix is not active.
+
+### Running the verification separately
+
+Run only the verification, for example after rebooting a machine that needed it:
+
+```bash
+ansible-playbook \
+  -i inventory.ini \
+  ansible-recipes/apply-hotfix-kernel-module/playbook.yml \
+  --tags verify \
+  -e module_src_dir=/root/cve_2026_145930/out/modules
+```
+
+Run only the installation and skip verification:
+
+```bash
+ansible-playbook \
+  -i inventory.ini \
+  ansible-recipes/apply-hotfix-kernel-module/playbook.yml \
+  --tags install \
+  -e module_src_dir=/root/cve_2026_145930/out/modules
+```
+
+Fail instead of only reporting when the hotfix is not active:
+
+```bash
+ansible-playbook \
+  -i inventory.ini \
+  ansible-recipes/apply-hotfix-kernel-module/playbook.yml \
+  --tags verify \
+  -e module_src_dir=/root/cve_2026_145930/out/modules \
+  -e verify_fail_when_inactive=true
+```
+
 ## Behavior Notes
 
 - When neither `kernel_version` nor `kernel_versions` is set, the default releases listed above are used.
 - Only the running kernel is considered. Kernels that are installed but not currently running are not changed.
 - `rmmod` is skipped when the module is not loaded. Strict mode fails only when a loaded module cannot be unloaded, for example because it is in use.
 - In loose mode, a failed `rmmod` is reported and the playbook continues. The old module stays loaded, `modprobe` is a no-op for the already-loaded module, and a reboot is required to activate the hotfix. The final `srcversion` report shows the version that is actually loaded.
-- `--check` validates the local source file and reports pending file changes, but does not run `depmod`, `rmmod`, or `modprobe`.
+- `--check` validates the local source file and reports pending file changes, but does not run `depmod`, `rmmod`, or `modprobe`. The read-only verification commands (`cat`, `modinfo`) do run in check mode, so `--tags verify --check` can report the current status without changing the host.
 - The playbook uses `become: true`. The control-node user must be able to read `module_src_dir`, and the target user must be able to write `/lib/modules` and run `depmod`, `rmmod`, and `modprobe` as root.
 
 ## Warnings

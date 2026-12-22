@@ -367,7 +367,7 @@ For recipe-specific details, see `ansible-recipes/upgrade-os-packages/README.md`
 
 ### apply-hotfix-kernel-module
 
-Installs a locally built kernel module hotfix into `/lib/modules/<running kernel>/updates/`, runs `depmod`, reloads the module, and reports its `srcversion`. Only hosts whose running kernel matches a selected release are changed.
+Installs a locally built kernel module hotfix into `/lib/modules/<running kernel>/updates/`, runs `depmod`, reloads the module, and reports its `srcversion`. It can also verify whether the loaded module is the hotfix version. Only hosts whose running kernel matches a selected release are changed.
 
 Path: `ansible-recipes/apply-hotfix-kernel-module/playbook.yml`
 
